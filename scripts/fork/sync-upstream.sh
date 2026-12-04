@@ -32,6 +32,15 @@ usage() {
     exit 2
 }
 
+# A branch checked out in another worktree must not move under it.
+branch_checked_out_elsewhere() {
+    local want="refs/heads/$1" line
+    while IFS= read -r line; do
+        [[ "$line" == "branch $want" ]] && return 0
+    done < <(git worktree list --porcelain 2>/dev/null)
+    return 1
+}
+
 for arg in "$@"; do
     case "$arg" in
         --check) check_only=1 ;;
@@ -137,6 +146,11 @@ for branch in "${branches[@]}"; do
             result=1
         fi
     else
+        if branch_checked_out_elsewhere "$branch"; then
+            echo "$branch: checked out in another worktree; refusing" >&2
+            result=1
+            continue
+        fi
         if git update-ref -m "fork sync: fast-forward $branch" \
             "$local_ref" "$remote_ref" "$local_ref"; then
             echo "$branch: fast-forwarded"
