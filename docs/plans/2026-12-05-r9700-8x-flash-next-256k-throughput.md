@@ -141,7 +141,7 @@ What is not established: a first token at 32k, and whether the gathered
 WMMA path is the wedge. The clean-boot gate-disabled trial in §3.4 answers
 the second question.
 
-### 3.2 256k EP8: load reaches rank 7, then expires
+### 3.2 256k EP8 on the default route: load reaches rank 7, then expires
 
 Command:
 
@@ -157,8 +157,9 @@ HIPFIRE_TOPOLOGY_EP=8 HSA_USERPTR_FOR_PAGED_MEM=1 \
   line and no sampling line.
 - The 32k retry reached only rank 6 in 15 minutes. Both timeouts were
   shorter than the measured cold load, so neither run is a first-token test.
-
-The 256k capacity case is open, not disproved.
+- With the gathered gate off the 256k run reached a first token on both
+  transports (§3.6 and §3.7). The 256k capacity case is admitted; the
+  default route's timeout is a load-time question, not a capacity limit.
 
 ### 3.3 EP8 constraints from the code
 
@@ -187,10 +188,66 @@ HIPFIRE_EP_PEER_ALLREDUCE=0 HIPFIRE_EP_PEER_ALLREDUCE_DECODE=0 \
 The run loaded all eight ranks and produced 8 tokens with
 `ttft=8828.7 ms` and `decode=1.80 tok/s` on prompt md5
 `4800a2ddde4312e40d692bd4d6ac193f`. The guard reported all eight GPUs
-idle afterwards. The gathered QSA WMMA kernel is the wedge, but the
-fallback route is far too slow to serve. The next step is a fast
-non-wedging path, not promoting the fallback; the 256k load remains
-open.
+idle afterwards. The gathered QSA route is the wedge. The last logged
+kernel is the PeaceMaker route `indexed_attention_gathered_wmma_f16_pm_gfx1201`
+(`crates/rdna-compute/src/route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1201.tsv`);
+the hipcc `indexed_attention_gathered_wmma.gfx1201.hip` twin is not proven
+here. The fallback route reaches a first token but is far too slow to
+serve. The next step is a fast non-wedging path, not promoting the
+fallback.
+
+### 3.5 32k EP8 with the gathered gate off and peer all-reduce on
+
+```bash
+HIPFIRE_TOPOLOGY_EP=8 HSA_USERPTR_FOR_PAGED_MEM=1 \
+HIPFIRE_QWEN4_QSA_WMMA_GATHER=0 \
+HIPFIRE_EP_PEER_ALLREDUCE=1 HIPFIRE_EP_PEER_ALLREDUCE_DECODE=1 \
+  hipfire run … --max-seq 32768 --spec off -n 16 --stats
+```
+
+All eight ranks loaded and the run produced 16 tokens with
+`ttft=8448.4 ms` and `decode=3.20 tok/s` on prompt md5
+`4800a2ddde4312e40d692bd4d6ac193f`. The guard reported all eight GPUs
+idle afterwards. With the gathered route disabled, the legacy unrooted
+peer all-reduce runs without a wedge and is 1.78× the RCCL decode result
+in §3.4. The gathered gate is required for the peer path: the default
+route with both peer transports wedged, and the gate is the variable that
+changed.
+
+### 3.6 256k EP8 with the gathered gate off and RCCL
+
+```bash
+HIPFIRE_TOPOLOGY_EP=8 HSA_USERPTR_FOR_PAGED_MEM=1 \
+HIPFIRE_QWEN4_QSA_WMMA_GATHER=0 \
+HIPFIRE_EP_PEER_ALLREDUCE=0 HIPFIRE_EP_PEER_ALLREDUCE_DECODE=0 \
+  hipfire run … --max-seq 262144 --spec off -n 8 --stats
+```
+
+The run loaded all eight ranks and produced 8 tokens with
+`ttft=8466.0 ms` and `decode=1.70 tok/s`. The guard reported all eight
+GPUs idle afterwards. The target 256k window is admitted on the fallback
+route. The decode figure is slightly below the 32k RCCL control; RCCL is
+not the fast transport here.
+
+### 3.7 256k EP8 with the gathered gate off and peer all-reduce on
+
+```bash
+HIPFIRE_TOPOLOGY_EP=8 HSA_USERPTR_FOR_PAGED_MEM=1 \
+HIPFIRE_QWEN4_QSA_WMMA_GATHER=0 \
+HIPFIRE_EP_PEER_ALLREDUCE=1 HIPFIRE_EP_PEER_ALLREDUCE_DECODE=1 \
+  hipfire run … --max-seq 262144 --spec off -n 16 --stats
+```
+
+The run loaded all eight ranks and produced 16 tokens with
+`ttft=8467.5 ms` and `decode=3.30 tok/s`, with all eight GPUs idle
+afterwards. The target window and the faster peer transport now coexist
+without a wedge. That is 1.94× the RCCL 256k result. It is still below a
+serving target; the next lever is the gathered prefill route or the
+host/peer topology, not the quantization format or the KV window.
+
+The current ceiling on this host is therefore 3.3 tok/s for one stream.
+Do not call that an optimal-throughput configuration. The 256k capacity
+and the non-wedging route are established; the fast route is not.
 
 ## 4. Candidate throughput configuration
 
@@ -198,8 +255,8 @@ This is the target, not a measured winner:
 
 ```bash
 export HIPFIRE_TOPOLOGY_EP=8
-export HIPFIRE_EP_PEER_ALLREDUCE=0
-export HIPFIRE_EP_PEER_ALLREDUCE_DECODE=0
+export HIPFIRE_EP_PEER_ALLREDUCE=1
+export HIPFIRE_EP_PEER_ALLREDUCE_DECODE=1
 export HIPFIRE_QWEN4_EP_EXPERT_HOTSET=0
 export HIPFIRE_QWEN4_QSA_WMMA_GATHER=0
 export HIPFIRE_SERVE_MULTI_SLOT=1
@@ -253,11 +310,13 @@ Why these values:
   value is a later A/B, not a default, because EP8 already has a static
   expert split.
 
-`HIPFIRE_EP_PEER_ALLREDUCE=0` selects the RCCL path. RCCL is installed
-(`/opt/rocm/lib/librccl.so`). A 32k RCCL retry also wedged, but on GPU 2
-alone rather than GPUs 1 and 2. The default stays `0` only as the
-less-wedge-prone first trial; it does not remove the rank-local wedge.
-Do not switch both variables without a control.
+`HIPFIRE_EP_PEER_ALLREDUCE=1` selects the legacy unrooted peer
+all-reduce. RCCL is installed (`/opt/rocm/lib/librccl.so`) and remains
+the fallback when peer access is unavailable. With the gathered gate off,
+the peer path runs without a wedge and beats RCCL at both 32k (§3.5) and
+256k (§3.7). With the gathered gate on, both transports wedged; do not
+enable the peer path without the gate off until the gathered route is
+fixed.
 
 `HIPFIRE_QWEN4_EP_EXPERT_HOTSET=0` is explicit because EP ignores the
 hotset. Leaving it unset is equivalent, but the explicit value prevents
