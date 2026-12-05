@@ -763,7 +763,8 @@ Stop at the first failed gate. Do not run the next case on a wedged GPU.
    arrives at 1,706.9 s and the request finishes at 1,707.5 s (215,712
    prompt tokens). That is ~126.4 token/s prefill and 28.8 token/s decode.
    All eight GPUs are idle afterwards; no reset. This is a prefill result,
-   not a usable 256k rate. See §3.8.
+   not a usable 256k rate. §14 then cuts the same class of request to
+   341.6 s by raising the prefill chunk to 24,576 rows.
 5. **Isolate the collective.** With the gathered gate off, compare 32k
    at `HIPFIRE_EP_PEER_ALLREDUCE=0` and `1`: RCCL gave 1.80 tok/s and
    the legacy unrooted peer gave 3.20 tok/s. With the gate on, both
@@ -813,3 +814,48 @@ decode measurements, not full-context throughput.
   in `tests/test_redline_daemon_harness.py` and the gfx12 census hash in
   `scripts/test-pm-rdna-xml.py`. They are not caused by the serve
   artifacts.
+
+## 14. Prefill chunk size is the long-context lever (2026-12-05)
+
+`HIPFIRE_PREFILL_CHUNK_ROWS` (`gpu_forward.rs`, `explicit_prefill_chunk_rows`,
+rounded down to 256-row tiles) decides how many rows one prefill forward runs
+and exchanges. The 4096-row default is a leaf-short-prompt choice; at long
+context it costs 3–5× the prefill time of a single large chunk.
+
+Material: `/data/ai/text/qwen3.8-flash-next-hfq-q8ple/…-base.mq4-xts`, EP8,
+gather off, peer all-reduce on, PM builder image off, memory clock 1,258 MHz.
+Prompt 21,504 tokens from `/tmp/opencode/prompt-24k.txt`; 16 tokens, greedy.
+
+| Requested chunk | Accepted chunk | Forward chunks | TTFT |
+|---|---|---|---|
+| 4096 (default) | 4096 | 6 | 84.96 s |
+| 8192 | 8192 | 3 | 29.29 s |
+| 16384 | 16384 | 2 | 18.45 s |
+| 24576 | 24576 | 1 | 18.39 s |
+
+The 24576-row chunk is 4.6× the prefill throughput of 4096 on the same
+prompt (1,170 vs 253 token/s). `HIPFIRE_PREFILL_MAX_BATCH` does not cap the
+chunk: `HIPFIRE_PREFILL_MAX_BATCH=2048` alone still ran 6 × 4096 rows and
+returned the same 84.94 s.
+
+At 16384 and 24576 rows every rank still keeps 49 of 49 expert layers
+resident (`reserve` grows 9.47 → 12.18 GiB, headroom stays +7.60 GiB), so
+the larger chunk does not cede experts or move the route.
+
+Near-256k through the serve route with `HIPFIRE_PREFILL_CHUNK_ROWS=24576`,
+prompt 744,660 bytes → 213,491 prompt tokens (md5
+`72616eeaa218cd980c25d91a6ca1143c`), 16 tokens:
+
+- TTFT **341.6 s**, wall 342.3 s, prefill **626.8 token/s**, decode 22.4
+  token/s. The 4096-row route took 1,706.9 s on a comparable prompt
+  (§3.8): **5.0× less latency** end to end.
+- Prefill throughput is lower at 256k (626.8) than at 24k (1,170) because
+  each row's attention cost grows with the prefix; 626.8 is the honest
+  256k figure.
+- Still thinking-only: `finish_reason: length`, `content: ""`.
+- All eight GPUs idle after, `hipfire stop` clean, no reset.
+
+Action: raise `configs/serve/qwen3.8-flash-next-ep8-256k.env` and the unit
+wrapper to `HIPFIRE_PREFILL_CHUNK_ROWS=24576` (keep 4096 as the short-prompt
+floor only if a future load cannot admit the larger chunk: the rung search
+falls back by itself). Re-pin the 256k timing row to 24576 rows.

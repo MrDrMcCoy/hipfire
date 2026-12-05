@@ -50,6 +50,22 @@ prefilled at 173.5 s (~138.7 token/s) and decoded at 31.8 token/s. Prefill
 is routed/arithmetic-bound; the memory clock is not its bottleneck, and the
 256k prefill is still 28 min.
 
+## Prefill chunk size is the long-context lever
+
+The 4,096-row `HIPFIRE_PREFILL_CHUNK_ROWS` default cost 84.96 s for a
+21.5k-token prefill. On the same prompt, 8,192 rows gave 29.29 s, 16,384
+rows 18.45 s and a single 24,576-row chunk 18.39 s (1,170 token/s, 4.6×
+the default). `HIPFIRE_PREFILL_MAX_BATCH` does not cap the chunk. Every
+rank still keeps 49 of 49 expert layers resident at the larger chunks:
+`reserve` grows 9.47 → 12.18 GiB, headroom stays +7.60 GiB.
+
+With 24,576-row chunks on the serve route, the near-256k prompt (213,491
+tokens) reached its first token in **341.6 s** at 626.8 token/s prefill and
+22.4 token/s decode (wall 342.3 s, all GPUs idle, no wedge) — 5.0× less
+latency than the 1,706.9 s the 4,096-row route needed. Prefill per token
+is slower at 256k than at 24k because each row's attention cost grows with
+the prefix. The larger chunk is the serving default to keep.
+
 ## PM builder image is the wedge
 
 With the gathered route ON (default) and only `HIPFIRE_QSA_GATHER_PM=0`
