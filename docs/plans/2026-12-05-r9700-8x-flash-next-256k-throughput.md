@@ -250,15 +250,20 @@ established; the fast route and the full-context rate are not.
 
 A 744,660-byte prompt (md5 `6009fa593d78483c9daccde5e738f2a3`) was sent
 through the EP8 serve route with the gathered gate off and peer on, from the
-systemd unit. The server answered HTTP 200 and the SSE role event at 125.4 s;
-the QSA context then mapped 219,469 tokens (3,408 MiB per rank) in ordinary
-4,096-row prefill chunks and bound the decode kernels at 2,010.6 s. The
-8-token budget went to thinking tokens, so the response carried no content.
-All eight GPUs were idle after the request and the service stopped cleanly;
-no reset was needed. The earlier manual trial's busy GPUs 0/1 were a stale
-daemon child, not this request. Full-context prefill is admitted and
-finishes, but at ~109 token/s it is not usable; no full-context decode rate
-exists.
+systemd unit, with the memory clock pinned at 1,258 MHz. The server answered
+HTTP 200 and the role event at 15.0 s. The first content token arrived at
+1,706.9 s (28.45 min) and the request stopped at 1,707.5 s: 16 content
+tokens, `usage.prompt_tokens=215,712`. That is ~126.4 token/s prefill and
+28.8 token/s decode. All eight GPUs were idle afterwards; no error and no
+reset.
+
+At the stock 96 MHz memory clock, the same prompt took 2,010.6 s to prefill
+and returned no content in an 8-token thinking budget. Pinning the memory
+clock improved prefill by 1.16× and decode by 8.7×. The 256k prefill is
+still 28 min: the memory clock is not the prefill bottleneck. The 32k-ish
+control (24,061 tokens, same pinned clock) prefilled at 173.5 s (~138.7
+token/s) and decoded at 31.8 token/s, so prefill is routed/arithmetic-bound,
+not bandwidth-bound.
 
 ## 4. Candidate serve configuration
 
@@ -296,6 +301,11 @@ flags:
   the link. The alternative is `passback` for a measured CPU split.
 
 The first is the main prefill lever. The second is unmeasured here.
+
+Host, not hipfire: pin the memory clock at its 1,258 MHz maximum (the user's
+`gpupower.service` does this at boot). At the stock 96 MHz memory clock,
+short-prompt decode was 3.3 token/s; at 1,258 MHz it was 28.8–31.9 token/s.
+Prefill moved only 1.16×, so this is a decode fix, not a 256k prefill fix.
 
 Why these values:
 
@@ -709,12 +719,13 @@ Stop at the first failed gate. Do not run the next case on a wedged GPU.
    8 tokens at 1.80 tok/s with no wedge, so the gathered route is the
    wedge and its gfx1201 path needs a separate fast fix; do not promote
    the fallback as the default. See §3.4.
-4. **Full 256k serve trial.** One fixed slot through the systemd unit.
-   Send a near-256k prompt and 8 tokens. The server answers HTTP 200/role
-   at 125.4 s, finishes prefill at 2,010.6 s (219,469 tokens), then the
-   8-token budget is all thinking and carries no content. The stop is clean
-   and leaves all eight GPUs idle; do not reset. This is a prefill result,
-   not a full-context decode rate. See §3.8.
+4. **Full 256k serve trial.** One fixed slot through the systemd unit,
+   memory clock pinned at 1,258 MHz. Send a near-256k prompt and 16 tokens.
+   The server answers HTTP 200/role at 15.0 s; the first content token
+   arrives at 1,706.9 s and the request finishes at 1,707.5 s (215,712
+   prompt tokens). That is ~126.4 token/s prefill and 28.8 token/s decode.
+   All eight GPUs are idle afterwards; no reset. This is a prefill result,
+   not a usable 256k rate. See §3.8.
 5. **Isolate the collective.** With the gathered gate off, compare 32k
    at `HIPFIRE_EP_PEER_ALLREDUCE=0` and `1`: RCCL gave 1.80 tok/s and
    the legacy unrooted peer gave 3.20 tok/s. With the gate on, both
@@ -754,11 +765,11 @@ decode measurements, not full-context throughput.
 - `systemctl --user start hipfire-serve@qwen38-flash-next-ep8-256k`
   reported active with `LimitMEMLOCK=8388608` and logged
   `idle eviction: off (--idle-timeout=0)`.
-- A near-256k prompt over HTTP against that unit returned HTTP 200 and the
-  SSE role event at 125.4 s; QSA mapped 219,469 tokens and prefill ended
-  at 2,010.6 s with 0 content tokens. `systemctl --user stop` then left
-  all eight GPUs idle and `scripts/serve/r9700-wedge-guard.sh --check`
-  exited 0.
+- A near-256k prompt over HTTP against that unit with the memory clock at
+  1,258 MHz returned HTTP 200/role at 15.0 s, first content at 1,706.9 s
+  and 16 tokens by 1,707.5 s: 126.4 token/s prefill, 28.8 token/s decode.
+  `systemctl --user stop` then left all eight GPUs idle and
+  `scripts/serve/r9700-wedge-guard.sh --check` exited 0.
 - `./scripts/no-gpu-ci.sh` passed 1,049 tests and failed three. The same
   three fail on pristine `beta` at `164520f44`: two Qwen4 shadow-plan tests
   in `tests/test_redline_daemon_harness.py` and the gfx12 census hash in

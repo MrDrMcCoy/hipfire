@@ -33,14 +33,19 @@ The 256k target window admits a first token on peer all-reduce; the
 measured short-prompt decode is 3.3 tok/s.
 
 The near-256k prompt (`744,660` bytes, md5 `6009fa593d78483c9daccde5e738f2a3`)
-now completes through the systemd EP8 unit with the gathered gate off and peer
-on. The server answered HTTP 200 and the SSE role event at 125.4 s; prefill
-mapped 219,469 tokens (3,408 MiB per rank) and finished at 2,010.6 s. The
-8-token budget went to thinking, so no content came back. The stop was clean:
-all eight GPUs were idle and the guard needed no reset. The earlier busy GPUs
-0 and 1 were a stale `daemon` child from the manual trial, not this request.
-Full-context prefill is admitted at ~109 token/s; full-context decode is not
-measured and remains unproven.
+now completes through the systemd EP8 unit with the gathered gate off, peer
+on, and the memory clock pinned at 1,258 MHz. The server answered HTTP 200
+and the role event at 15.0 s; the first content token arrived at 1,706.9 s
+and the request stopped at 1,707.5 s with 16 tokens. Usage reported 215,712
+prompt tokens: ~126.4 token/s prefill and 28.8 token/s decode. All eight
+GPUs were idle afterwards; no error and no reset.
+
+At the stock 96 MHz memory clock the same prompt took 2,010.6 s to prefill
+and returned no content in an 8-token thinking budget. Pinning the clock
+improved prefill 1.16× and decode 8.7×. The 32k-ish control (24,061 tokens)
+prefilled at 173.5 s (~138.7 token/s) and decoded at 31.8 token/s. Prefill
+is routed/arithmetic-bound; the memory clock is not its bottleneck, and the
+256k prefill is still 28 min.
 
 The serve template now passes `--max-seq`, `--spec off` and
 `--continuous-batch-size 1`, and no `--tp`, `--multi-slot-paged` or swap
