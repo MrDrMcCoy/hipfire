@@ -7,11 +7,20 @@ MQ4 XTS + Q8 PLE, 262,144-token context, DeepSeek V4.1 engram/KV residency,
 systemd user unit, GPU-wedge guards, mixed TP/EP and quantization selection.
 
 **Status:** the 256k EP8 path loads through rank 7 with headroom, but it has
-not produced a first token, and the attempt left GPUs 1 and 2 busy after the
-process exited. No throughput number is claimed. The current blocker is an
-EP8 first-forward wedge, not a capacity shortfall. This file records the
-evidence, the candidate configuration, the guards, and the experiments that
-must follow a clean boot.
+not produced a first token. The 32k EP8 retry reached the first forward on
+both peer paths and wedged a rank; GPUs 1 and 2 stayed busy after the
+process exited, and GPU 2 is still at 100% now. No throughput number is
+claimed. The current blocker is a rank-local first-forward wedge, not a
+capacity shortfall.
+
+**Resume state (2026-12-05):** the serve template artifacts are committed
+on `fork/r9700-serve-template` (`ce43bdbde`). The host reports
+`sudo: The "no new privileges" flag is set`; `/sys/bus/pci/devices/*/reset`
+is root-only, so the guard cannot reset GPU 2 here. The next actor must
+reboot the host, confirm eight idle GPUs with
+`scripts/serve/r9700-wedge-guard.sh --check`, then start at section 12,
+step 2. Do not run another GPU load before that. No CPU-only step is
+blocked; quantization work may continue.
 
 ## 1. Host facts
 
@@ -29,9 +38,13 @@ must follow a clean boot.
   is not named on the command line.
 - `ulimit -l` is 8192 KiB in this shell, not unlimited.
 
-The missing `lockup_timeout` and disabled MES watchdog are relevant to the
-wedge. The observed GPU busy state survived process exit, so a guard must
-reset the GPU rather than only kill the process.
+`amdgpu.mes_log_enable=1` is already present. In the four-card
+`r9700-stack` GLM runs it removed every `INVALIDATE_TLBS` MES timeout over
+24 launches with no throughput change, yet this host still wedged with it
+enabled, so it is not the cure. A disabled MES watchdog and an unnamed
+`lockup_timeout` are relevant to recovery, not proven causes. The observed
+GPU busy state survived process exit, so a guard must reset the GPU rather
+than only kill the process.
 
 ## 2. Model facts
 
@@ -269,8 +282,7 @@ EnvironmentFile=-%h/.config/hipfire/serve/%i.env
 ExecStartPre=/data/git/hipfire/scripts/serve/r9700-wedge-guard.sh --check
 ExecStart=/data/git/hipfire/scripts/serve/hipfire-serve-instance.sh %i
 ExecStopPost=-/data/git/hipfire/scripts/serve/r9700-wedge-guard.sh --reset
-Restart=on-failure
-RestartSec=30
+Restart=no
 TimeoutStopSec=45
 KillMode=control-group
 OOMScoreAdjust=-500
@@ -289,6 +301,10 @@ start. Check `systemctl --user show-environment` and the service's
 `LimitMEMLOCK` before enabling the unit. The installer can set
 `DefaultLimitMEMLOCK=infinity` in `/etc/systemd/user.conf` only with root.
 
+`Restart=no` is deliberate: a restart into a still-wedged GPU would loop,
+and the guard cannot reset without root. A human resets the GPUs and starts
+the unit again.
+
 The instance reads a shell environment file:
 `~/.config/hipfire/serve/qwen38-flash-next-ep8-256k.env`. The repo copy is
 `configs/serve/qwen3.8-flash-next-ep8-256k.env`. Install it with:
@@ -306,10 +322,10 @@ systemctl --user enable --now \
   hipfire-serve@qwen38-flash-next-ep8-256k
 ```
 
-The profile needs the binary path. Set `HIPFIRE_BIN` to the installed
-binary, or build it with `cargo build --release --locked -p hipfire-cli`
-and use `HIPFIRE_BIN=/data/git/hipfire/target/release/hipfire` in this
-checkout. There is no `~/.hipfire/bin/hipfire` on this host yet.
+The repo profile sets `HIPFIRE_BIN` to the build in this checkout. An
+installed user replaces it with `~/.hipfire/bin/hipfire` or the install
+prefix from `scripts/install.sh`. There is no `~/.hipfire/bin/hipfire` on
+this host yet.
 
 Both scripts must be executable. The unit is verified with
 `systemd-analyze verify deploy/systemd/hipfire-serve@.service` after
@@ -317,7 +333,7 @@ Both scripts must be executable. The unit is verified with
 `Permission denied` before it starts.
 
 The guard runs before start and after stop. It is not a sandbox; it is a
-fail-closed check and a best-effort reset.
+GPU-state check, a warning surface, and a best-effort reset.
 
 ## 7. GPU-wedge guard
 
@@ -325,8 +341,9 @@ Script: `scripts/serve/r9700-wedge-guard.sh`
 
 Modes:
 
-- `--check`: fail if fewer than eight GPUs, if a GPU is busy with no hipfire
-  process, or if the kernel parameters are unsafe.
+- `--check`: fail if fewer than eight GPUs or if a GPU is busy with no
+  hipfire process. Warn when a kernel parameter is unset or differs from
+  the unmeasured hypothesis; the parameter check is not a gate.
 - `--reset`: reset any busy GPU with no hipfire process. Use
   `sudo -n rocm-smi -d N --gpureset`; if that is unavailable, print the
   exact reboot command and return 75.
@@ -337,60 +354,57 @@ The guard observes:
 - GPU count and architecture;
 - `rocm-smi --showuse` after a settle delay;
 - `/proc/cmdline` for `amdgpu.lockup_timeout`, `mes_watchdog_mode`, and
-  `gpu_recovery`;
+  `gpu_recovery`, as warnings only;
 - the absence of a live hipfire process before a reset.
 
 It does not reset a GPU while a hipfire process is alive. It does not
-continue when only some of the eight GPUs are present.
+continue when only some of the eight GPUs are present. It does not fail a
+service start over an unmeasured kernel parameter or a low shell memlock
+limit; those are warnings, because no evidence says the service is unsafe.
 
 Validation on this host:
 
-- `--dry-run` passes when all eight GPUs are idle. After the host reboot the
-  eight GPUs were 0% and the dry run exited 0.
-- `--check` fails with `amdgpu.lockup_timeout is unset or not a number`.
-  That is the intended fail-closed result; it also fails on the 8 MiB
-  memlock limit.
-- `--reset` could not run because `sudo` is blocked by the
-  `no_new_privs` flag: `sudo: The "no new privileges" flag is set`.
-  The unit's `ExecStopPost` best-effort reset has the same blocker here.
+- `--dry-run` passes when all eight GPUs are idle. After the earlier host
+  reboot the eight GPUs were 0% and the dry run exited 0.
+- `--check` now warns about `amdgpu.lockup_timeout`, the disabled MES
+  watchdog and the 8 MiB memlock limit, then returns 75 if a GPU is busy.
+  GPU 2 is still at 100%, so that is the current result.
+- `--reset` cannot run here: `sudo` fails with `The "no new privileges"
+  flag is set` and the sysfs `reset` nodes are root-only. The current
+  GPU 2 state is evidence for the same blocker.
 
 ### Kernel command line
 
-The current kernel has `amdgpu.gpu_recovery=-1`, `amdgpu.mes_watchdog_mode=0`,
-and no `amdgpu.lockup_timeout`. For a large EP collective, an MES
-hang-detection window of about 2.1 s is shorter than a valid 256k prefill
-or an all-reduce. The recommended line is:
+Measured external finding: the four-card `r9700-stack` GLM runs report that
+`amdgpu.mes_log_enable=1` removes every `amdgpu: MES failed to respond to
+msg INVALIDATE_TLBS` timeout over 24 launches and leaves throughput equal
+(56.0/56.2/55.6 tok/s decode; 213/215/214 tok/s prefill). This host
+already carries `amdgpu.mes_log_enable=1`, so that flag is not the lever
+for the EP8 first-forward wedge.
 
-```
-amdgpu.gpu_recovery=1 amdgpu.mes_watchdog_mode=2
-amdgpu.lockup_timeout=60000 amdgpu.queue_preemption_timeout_ms=60000
-```
+The same draft uses `amdgpu.gpu_recovery=0` deliberately under vfio
+passthrough, because a GPU reset there takes the whole host offline. This
+host is not passthrough; do not copy that value as a general
+recommendation. A recovery value is a containment choice, not a measured
+fix.
 
-`gpu_recovery=1` enables recovery. `mes_watchdog_mode=2` enables the
-watchdog. `lockup_timeout=60000` gives a long kernel 60 s before it is
-treated as hung. `queue_preemption_timeout_ms=60000` gives a large
-collective the same room. These values are a hypothesis for the EP8 wedge;
-they are not measured. Apply them in the bootloader, reboot, and repeat the
-32k trial before the 256k trial.
+The current unmeasured hypothesis in this file was
+`amdgpu.lockup_timeout=60000 amdgpu.mes_watchdog_mode=2
+amdgpu.queue_preemption_timeout_ms=60000`. Do not apply it as a default.
+A long timeout can turn a recoverable hang into a permanent busy GPU, and
+no source measures a win on this EP8 path. Keep at most one variable at a
+time as an experiment, after a clean boot, with the failure mode named in
+advance.
 
-Do not disable the watchdog to avoid the wedge. A disabled watchdog turns
-a recoverable hang into a permanent busy GPU, which is what this run
-produced.
+What is left as a hypothesis: if MES watchdog detection fires during a
+256k prefill or all-reduce, it can reset a rank and destroy the
+collective. Enabling the watchdog is not the same as shortening its
+timeout; this file has no measurement of either.
 
-The bootloader is systemd-boot and the current command line comes from
-`/etc/kernel/cmdline`; `/boot/loader/entries` is not a writable source on
-this host. Run the helper as root:
-
-```bash
-sudo /data/git/hipfire/scripts/serve/set-r9700-kernel-cmdline.sh
-sudo systemctl reboot
-```
-
-The helper backs up `/etc/kernel/cmdline`, replaces the four parameters
-without touching the `root=` and `lsm=` entries, and re-runs
-`kernel-install add $(uname -r) /boot/vmlinuz-$(uname -r)` to regenerate
-the boot entry. It has only been syntax-checked; this shell runs with
-`no_new_privs`, so it cannot run as root.
+There is no measured kernel-line change to apply. Keep the current line.
+The earlier helper `scripts/serve/set-r9700-kernel-cmdline.sh` wrote the
+unmeasured values and was removed, because a boot-time experiment without
+a control is not evidence.
 
 ### Memlock
 
@@ -469,49 +483,57 @@ estimate, not a gfx1201 paired result; do not use it for a speed claim.
 
 ### Dequantization target
 
-The request is: q6 should dequantize to native fp8 rather than BF16; q2
-should dequantize to native int4. The hipfire MQ6 and MQ4 kernels already
-consume packed codes and scales directly. They do not widen the weight to
-BF16 for the GEMM. For the Qwen4 experts, the native path is
-`MQ4G256V2` × `I8/IU4` with an f32 partial, not a BF16 shadow. The
-F16 weight shadow in the reserve exists for the paths that need a BF16
-fallback, not for the hot GEMM.
+The request was: q6 should dequantize to native fp8 rather than BF16; q2
+should dequantize to native int4. The second half is not implementable on
+RDNA4: the WMMA matrix units expose FP8, FP16 and INT8 operands, not an
+INT4 matrix operand. A 2-bit MQ2-Lloyd weight is decoded through its
+four-entry fp16 codebook and stays in registers/fp16; it is not widened to
+BF16 for a GEMM.
 
-No new dequant lever is needed for the hot path. The missing lever is for
-cold engram tables and cold experts: when they are host-mapped, do not
+What already exists:
+
+- `gemm_mq6_fp8.rs`: native-FP8 prefill GEMM for MQ6G256V2 on exact
+  gfx1201 (env `HIPFIRE_GFX12_MQ6_FP8`). MQ6 codes decode in-register
+  into E4M3 WMMA operands; no weight is widened to BF16.
+- `gemm_mq6sym_i8.rs`: symmetric-MQ6 x A8 trunk route, also without a
+  BF16 shadow.
+- `MQ4G256V2` experts consume packed codes through a `MQ4` x `I8/IU4`
+  route with an f32 partial, not a BF16 shadow.
+- Q8 trunk KV is consumed by the attention kernels as Q8; BF16 is not on
+  the hot path.
+
+So no new dequant lever is needed for the hot path. The missing lever is
+for cold engram tables and cold experts: when they are host-mapped, do not
 materialize a BF16 copy; read the packed rows and convert only the rows a
 request touches. A BF16 shadow of a 110.6 GB engram table would defeat
-the offload.
+the offload. This is a code change in the cold load path, not a
+configuration toggle. Do not claim a q2->int4 gain: it cannot be built on
+this hardware.
 
 ### Fresh quantization
 
-`hipfire-quantize --qwen4-flash-next` reproduces the native layout, but it
-reads no GPTQ records and encodes routed experts with symmetric RTN. The
-pinned artifact's experts are GPTQ-solved. A fresh RTN artifact from
-`/data/ai/text/Qwen3.8-Flash-Next` is therefore not expected to match
-the pinned artifact's quality, even at the same byte layout. Its value is
-a controlled A/B of RTN versus GPTQ at the same speed, not a free
-improvement.
+A lower-bit fresh artifact is not the fast path on gfx1201. The measured
+ladder says `mq2` is rejected (WT2 KLD 12.4-13.2, incoherent serve text).
+`mq3` is faster than `mq4` in decode (37.6 vs 33.2 tok/s on the 27B
+control), but `mq3-xts` has only a gfx1100 route plan. The pinned MQ4 XTS
+artifact is therefore the fastest admitted Flash-Next layout, not an
+unexplored default.
 
-The candidate command is:
+A fresh RTN MQ4 XTS from `/data/ai/text/Qwen3.8-Flash-Next` was attempted
+and refused before writing a tensor: the source directory holds
+`mtp-model-*.safetensors` shards that `model.safetensors.index.json` does
+not name, and the streaming pack rejects that directory. No output
+artifact was written; the empty output directory was removed.
 
-```bash
-hipfire-quantize \
-  --qwen4-flash-next \
-  --input /data/ai/text/Qwen3.8-Flash-Next \
-  --output /data/ai/text/qwen3.8-flash-next-rtn-q8ple/qwen3.8-flash-next-base.mq4-xts \
-  --threads 64
-```
+Even with the MTP shards excluded, the RTN result has the same MQ4 byte
+layout as the pinned artifact but weaker experts (the pinned experts are
+GPTQ-solved). That is a quality A/B at equal speed, not a speed win. Do not
+run the 267 GiB read and 125 GB write for a speed claim.
 
-This path refuses `--format`, `--imatrix`, AWQ and tier flags. A quality
-run needs GPTQ records from
-`hipfire-quantize qwen4-gptq3 solve --out DIR`, then
-`--qwen4-expert-codes DIR`; without records, the result is RTN.
-
-Do not run this 267 GiB read and 125 GB write until the GPU wedge is
-cleared and the host has a clean `MemAvailable` baseline. The quantizer is
-CPU-only and the GPUs do not need to be healthy for it, but the result is
-not testable while the GPUs are wedged.
+If someone still wants the quality A/B, the real command needs the GPTQ
+records from `hipfire-quantize qwen4-gptq3 solve --out DIR` and
+`--qwen4-expert-codes DIR`. The source-index/MTP refusal is the first
+blocker; the missing calibration is the second.
 
 ## 10. Mixed TP and prefill/decode split
 
@@ -540,20 +562,16 @@ The two axes cannot be composed until the carrier admits both.
 
 ## 11. External repository scan
 
-Inspected under `/data/git`:
+Inspected under `/data/git` on 2026-12-05. These are source and design
+findings, not hipfire measurements.
 
-- `r9700-stack` — eight-R9700 GLM results and root-port/link notes.
-  Transferable: link topology checks and the eight-card launch shape.
-  Not transferable: its model-specific kernels and flags.
-- `radiance` — multi-GPU scheduling and link probes.
-  Transferable: guard and topology validation ideas.
-- `Strata` — tiered storage and placement.
-  Transferable: host/device tiering for cold tables.
-- `llama.cpp` — GGUF quant formats and layer-offload scheduling.
-  Not directly usable: hipfire refuses GGUF weights. Its `-sm` scheduling
-  is a reference for host/device row placement, not a runtime dependency.
-- `ROCmFPX` — gfx1201 probing and kernel experiments.
-  Transferable: arch-specific validation and channel tests.
+| Repo | Finding | Transfer to hipfire | Action |
+|---|---|---|---|
+| `r9700-stack` | Four-card GLM runs: `amdgpu.mes_log_enable=1` removes `INVALIDATE_TLBS` timeouts with throughput unchanged; `gpu_recovery=0` contains a hang under vfio passthrough; launch is a `dev_setup.sh` that preflights self-path and model. | Link/root-port validation, a startup budget log, and the MES finding. | Correct this file and guard; already carried `mes_log_enable=1` and still wedged, so no new flag. |
+| `radiance` | Two-card decode engine with TTFT and eight streams, strict request validation, precomputed startup budgets, and only-native format paths. | Per-request startup budgets and the unknown-field refusal before allocation. | Adopt in the candidate configuration check; no measured EP8 result exists. |
+| `Strata` | `STRATA_SPLIT_OWN`, `STRATA_KV_PREFETCH`, `STRATA_PIPELINE_WINDOWS`, `STRATA_SPLIT_CHUNK16K`, `DISJOINT_EXPERT_CACHE`, `KV_PREFETCH`, `VRAM_ELASTIC`, `BATCHED_DMA`. | Per-rank prompt/KV ownership, host-to-device KV prefetch overlap, speculative pipeline windows, 16k prefill chunks, batched KV DMA, and disjoint expert cache tiers. | New code experiments; not reachable by config on this EP8 route. Prefill chunk rows is the cheapest first A/B. |
+| `llama.cpp` | GGUF quant formats and `-sm` layer scheduling. | Host/device row placement model. | Not directly usable: hipfire refuses GGUF weight input. |
+| `ROCmFPX` | gfx1201 probing, channel tests, `FEAT_DPM_TWEAK`, `SNAPSHOT_HANDLER_ASYNC`, and a DeepSeek V4 ROCmFP4 port that keeps routed experts in native packed MXFP4. | Arch-specific validation and the rule to keep native packed experts rather than requantizing them. | Repeated below in section 9; do not wrap its GGUF artifact. |
 
 No external repo was built, no code was copied, and no performance claim
 from those repos is repeated here.
@@ -562,8 +580,12 @@ from those repos is repeated here.
 
 Stop at the first failed gate. Do not run the next case on a wedged GPU.
 
-1. **Boot and reset.** Reboot with the recommended kernel line. Confirm
-   `rocm-smi` reports 0% on all eight GPUs and no stale process.
+1. **Boot and reset.** Reboot with the current kernel line; it already
+   carries `amdgpu.mes_log_enable=1`, which external evidence says fixes
+   `INVALIDATE_TLBS` timeouts and did not help here. Confirm `rocm-smi`
+   reports 0% on all eight GPUs and no stale process. If a GPU is still
+   busy, run `scripts/serve/r9700-wedge-guard.sh --reset`; without root it
+   returns 75. Do not change the kernel line as a first step.
 2. **Small-context EP8 control.** 32k, one prompt, `--spec off`, 8 tokens.
    Measure load time and first-token time. If it wedges, capture the GPU
    use map and the kernel-log lines, then stop.

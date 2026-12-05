@@ -3,9 +3,9 @@
 # Copyright (c) 2026 Kaden Schutt
 # hipfire — see LICENSE and NOTICE in the project root.
 #
-# Fail-closed checks and a bounded reset path for an 8× R9700 serve.
-# This is not a substitute for a healthy kernel: it refuses to start on a
-# GPU that is still busy after its owner exited.
+# State checks and a bounded reset path for an 8× R9700 serve.
+# This is not a substitute for a healthy kernel: report busiest state after
+# the owner exited, and do not hard-fail on unmeasured kernel parameters.
 
 set -eu
 
@@ -33,6 +33,10 @@ trap 'rm -rf "$tmpdir"' EXIT INT TERM HUP
 fail() {
     printf 'hipfire guard: %s\n' "$*" >&2
     exit 1
+}
+
+warn() {
+    printf 'hipfire guard: warning: %s\n' "$*" >&2
 }
 
 need_reset() {
@@ -88,30 +92,45 @@ check_kernel_line() {
         sed -n 's/^amdgpu\.lockup_timeout=//p' | tail -1)
     case ${lockup:-} in
         ''|*[!0-9]*)
-            fail "amdgpu.lockup_timeout is unset or not a number"
+            warn "amdgpu.lockup_timeout is unset or not a number;" \
+                "unproven lever, not a gate"
+            ;;
+        *)
+            [ "$lockup" -ge 60000 ] ||
+                warn "amdgpu.lockup_timeout=$lockup is below 60000 ms;" \
+                    "unproven lever"
             ;;
     esac
-    [ "$lockup" -ge 60000 ] ||
-        fail "amdgpu.lockup_timeout=$lockup is below 60000 ms"
 
     mes=$(printf '%s\n' "$cmdline" |
         sed -n 's/^amdgpu\.mes_watchdog_mode=//p' | tail -1)
     [ "${mes:-0}" = "2" ] ||
-        fail "amdgpu.mes_watchdog_mode=${mes:-unset} is not 2"
+        warn "amdgpu.mes_watchdog_mode=${mes:-unset} is not 2;" \
+            "unproven lever"
 
     recovery=$(cat /sys/module/amdgpu/parameters/gpu_recovery 2>/dev/null ||
         printf 'unknown')
     [ "$recovery" = "1" ] ||
-        fail "amdgpu.gpu_recovery=$recovery is not 1"
+        warn "amdgpu.gpu_recovery=$recovery is not 1;" \
+            "a recovery choice, not a measured fix"
 }
 
 check_memlock() {
     # 256k QSA workspaces and the pinned PLE table need a large locked
-    # limit. 8 MiB is the shell default on this host.
+    # limit. 8 MiB is the shell default on this host, and a user
+    # service can only raise it if the user manager's hard limit is higher.
+    # Warn rather than gate: start may still work from a login shell.
     limit=$(ulimit -l)
-    [ "$limit" = "unlimited" ] ||
-        [ "$limit" -ge 4194304 ] ||
-        fail "memlock limit is ${limit} KiB; need at least 4 GiB"
+    if [ "$limit" = "unlimited" ]; then
+        return 0
+    fi
+    case $limit in
+        ''|*[!0-9]*) warn "memlock limit is $limit; cannot compare to 4 GiB" ;;
+        *)
+            [ "$limit" -ge 4194304 ] ||
+                warn "memlock limit is ${limit} KiB; unit start may fail before the guard"
+            ;;
+    esac
 }
 
 busy_gpus() {

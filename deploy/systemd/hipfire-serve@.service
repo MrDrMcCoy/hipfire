@@ -25,8 +25,9 @@ ExecStart=/data/git/hipfire/scripts/serve/hipfire-serve-instance.sh %i
 # serve process is alive; otherwise this logs and asks for a manual run.
 ExecStopPost=-/data/git/hipfire/scripts/serve/r9700-wedge-guard.sh --reset
 
-Restart=on-failure
-RestartSec=30
+# A failed start must not restart into a still-wedged GPU. A human
+# resets the cards, then starts the unit again.
+Restart=no
 TimeoutStopSec=45
 KillMode=control-group
 
