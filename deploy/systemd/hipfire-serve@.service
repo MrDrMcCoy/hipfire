@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Kaden Schutt
+# hipfire — see LICENSE and NOTICE in the project root.
+
+[Unit]
+Description=hipfire serve instance %i
+Documentation=file:/data/git/hipfire/docs/plans/2026-12-05-r9700-8x-flash-next-256k-throughput.md
+After=network-online.target
+Wants=network-online.target
+# A failed start after a GPU wedge must not disable the unit forever.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=HOME=%h
+EnvironmentFile=-%h/.config/hipfire/serve/%i.env
+
+# Fail closed before load if the GPUs are already busy or the kernel is
+# configured for an MES reset window that a large collective exceeds.
+ExecStartPre=/data/git/hipfire/scripts/serve/r9700-wedge-guard.sh --check
+
+ExecStart=/data/git/hipfire/scripts/serve/hipfire-serve-instance.sh %i
+
+# Best effort: a killed daemon leaves the GPU wedged. Reset only when no
+# serve process is alive; otherwise this logs and asks for a manual run.
+ExecStopPost=-/data/git/hipfire/scripts/serve/r9700-wedge-guard.sh --reset
+
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=45
+KillMode=control-group
+
+# Page-locked host memory holds the parked KV sessions and the offload
+# passback buffers. The default user limit is far smaller than this.
+LimitMEMLOCK=infinity
+# 256k sessions use large mappings and many small descriptors.
+LimitNOFILE=1048576
+# Leave room for the desktop and the page cache; the daemon reports OOM
+# long before this cap.
+MemoryMax=90%
+TasksMax=infinity
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=default.target
