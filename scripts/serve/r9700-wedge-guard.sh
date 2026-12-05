@@ -128,7 +128,7 @@ check_memlock() {
         ''|*[!0-9]*) warn "memlock limit is $limit; cannot compare to 4 GiB" ;;
         *)
             [ "$limit" -ge 4194304 ] ||
-                warn "memlock limit is ${limit} KiB; unit start may fail before the guard"
+                warn "memlock limit is ${limit} KiB; start may fail"
             ;;
     esac
 }

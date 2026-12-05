@@ -183,6 +183,7 @@ export HIPFIRE_TOPOLOGY_EP=8
 export HIPFIRE_EP_PEER_ALLREDUCE=0
 export HIPFIRE_EP_PEER_ALLREDUCE_DECODE=0
 export HIPFIRE_QWEN4_EP_EXPERT_HOTSET=0
+export HIPFIRE_QWEN4_QSA_WMMA_GATHER=0
 export HIPFIRE_SERVE_MULTI_SLOT=1
 
 hipfire serve \
@@ -214,6 +215,11 @@ a request.
 
 Why these values:
 
+- `HIPFIRE_QWEN4_QSA_WMMA_GATHER=0`: the 32k RCCL run's last logged
+  kernel was `indexed_attention_gathered_wmma_f16_pm_gfx1201`. The hg4 route
+  is slower per token in isolation, but it is the control that tells the
+  wedge apart from a peer/collective fault. Do not change KV backend in the
+  same trial.
 - `--max-seq 262144` is the target window and fits with +10.42 GiB per rank.
 - `--spec off`: EP refuses MTP, DFlash, DSpark, and n-gram drafting.
 - `--multi-slot-paged`: shared paged KV with prefix sharing and COW. The
