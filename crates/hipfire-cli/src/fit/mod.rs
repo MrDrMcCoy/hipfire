@@ -816,6 +816,61 @@ fn analyze_model(
         routes: link_routes(device),
     };
     match admitted.topology {
+        EffectiveTopology::Expert(ep) if admitted.arch_id == 16 => {
+            // Each rank holds its share of every routed expert stack and the
+            // replicated non-expert weights, so this plan is per rank.
+            if let ModelSource::Hfq(hfq) = &admitted.source {
+                let emulated = hipfire_runtime::config::get().emulate_gpus.is_some();
+                match hipfire_loader::admission::qwen4_ep_rank_devices(
+                    ep,
+                    machine.devices.len(),
+                    emulated,
+                ) {
+                    Ok(rank_devices) => {
+                        let analysis = qwen4::analyze_expert_parallel(&qwen4::Qwen4EpRequest {
+                            hfq,
+                            ep,
+                            rank_devices: &rank_devices,
+                            host: machine,
+                            params: &params,
+                        });
+                        plan.placement = analysis.placement;
+                        result.findings.extend(analysis.findings);
+                        result.notes.extend(analysis.notes);
+                        result.details.extend(analysis.details);
+                    }
+                    Err(error) => {
+                        plan.placement.summary =
+                            "no placement: the rank device table is refused".into();
+                        plan.placement.decided_at_load = true;
+                        result.findings.push(Finding::fails(
+                            "experts",
+                            error,
+                            "one visible device per rank (hardware.devices), or HIPFIRE_EMULATE_GPUS for a logical split",
+                        ));
+                    }
+                }
+            } else {
+                result.findings.push(Finding::undetermined(
+                    "experts",
+                    "Qwen4 expert placement requires an HFQ weight manifest",
+                    Some("choose a published HFQ tier with `hipfire pull`".into()),
+                ));
+            }
+            result.findings.push(Finding::undetermined(
+                "context",
+                "multi-GPU capacity is sized per rank at load",
+                None,
+            ));
+            for rank in &machine.devices {
+                result.notes.push(format!(
+                    "GPU{} {}: {} free",
+                    rank.index,
+                    rank.arch,
+                    rank.free.map(gib).unwrap_or_else(|| "unknown".into())
+                ));
+            }
+        }
         EffectiveTopology::Pipeline(_) | EffectiveTopology::Expert(_) => {
             plan.placement.summary = "per-rank placement decided at load".into();
             plan.placement.decided_at_load = true;

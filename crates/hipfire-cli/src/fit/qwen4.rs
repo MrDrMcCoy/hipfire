@@ -67,26 +67,8 @@ fn analyze_inventory(req: &Qwen4Request<'_>) -> Result<ArchFit, String> {
     let config = &receipt.config;
     // The loader-private qwen4_entry_bytes (qwen4_slab.rs:28-42) is a
     // recipe-arena lookup, not a sizing formula. Read the same public plan.
-    // Ordinary data_size equals tensor_data().len(), without faulting payload
-    // pages (and remains usable for a sparse, header-only source replica).
     let bytes_of = |entry: &hipfire_runtime::weight_manifest::WeightEntry| {
-        if let Qwen4TierRecipe::FlashNextSlab { arenas, .. } = &recipe {
-            if entry
-                .name
-                .ends_with(hipfire_arch_qwen4::expert_arena::ARENA_SUFFIX)
-            {
-                return entry
-                    .layer
-                    .and_then(|layer| arenas.layer(layer))
-                    .map(|layer| layer.bytes as u64);
-            }
-        }
-        hipfire_arch_qwen4::stock_mtp_sidecar::Qwen4StockSources {
-            base: req.hfq,
-            mtp: stock_mtp.as_ref().map(|bound| &bound.hfq),
-        }
-        .find_tensor_info(&entry.name)
-        .map(|info| info.data_size as u64)
+        entry_bytes(req.hfq, recipe, stock_mtp.as_ref(), entry)
     };
     let (non_expert, layer_experts) =
         residency::resident_split(&receipt.manifest.weights, bytes_of)?;
@@ -494,6 +476,304 @@ fn host_findings(report: &mut ArchFit, lower: u64, upper: u64, host: &FitHost) {
     });
 }
 
+/// `qwen4 fit` on an expert-parallel load (`topology.ep`): one rank set whose
+/// members share the non-expert weights and hold one share of every routed
+/// expert stack (`Qwen4EpPlacement`, the loader's seal split).
+pub(crate) struct Qwen4EpRequest<'a> {
+    pub hfq: &'a HfqFile,
+    /// The effective expert-parallel size (the seal's, else `topology.ep`).
+    pub ep: usize,
+    /// The device each rank runs on (`qwen4_ep_rank_devices`).
+    pub rank_devices: &'a [i32],
+    pub host: &'a FitHost,
+    pub params: &'a Value,
+}
+
+/// The payload size the loader reads for `entry`: the slab arena's exact byte
+/// count, else the admitted receipt's or the stock-FP8 sidecar's `data_size`.
+/// Ordinary `data_size` equals `tensor_data().len()`, without faulting payload
+/// pages (and remains usable for a sparse, header-only source replica).
+fn entry_bytes(
+    hfq: &HfqFile,
+    recipe: &Qwen4TierRecipe,
+    stock_mtp: Option<&hipfire_arch_qwen4::stock_mtp_sidecar::BoundStockMtpSidecar>,
+    entry: &hipfire_runtime::weight_manifest::WeightEntry,
+) -> Option<u64> {
+    if let Qwen4TierRecipe::FlashNextSlab { arenas, .. } = recipe {
+        if entry
+            .name
+            .ends_with(hipfire_arch_qwen4::expert_arena::ARENA_SUFFIX)
+        {
+            return entry
+                .layer
+                .and_then(|layer| arenas.layer(layer))
+                .map(|layer| layer.bytes as u64);
+        }
+    }
+    hipfire_arch_qwen4::stock_mtp_sidecar::Qwen4StockSources {
+        base: hfq,
+        mtp: stock_mtp.map(|bound| &bound.hfq),
+    }
+    .find_tensor_info(&entry.name)
+    .map(|info| info.data_size as u64)
+}
+
+/// Every rank's expert-layer decision, merged: `Ok(Some(_))` is a layer count,
+/// `Ok(None)` a split a tier plan or hot set decides at load, `Err` a rank that
+/// cannot fit its share. A layer is in VRAM only where every rank holds room
+/// for its share, so the plan keeps the fewest layers any rank holds.
+fn merge_rank_placements(
+    moe_layers: usize,
+    rank_layers: &[Result<Option<usize>, String>],
+    host_lower: u64,
+) -> PlacementPlan {
+    let refusal = rank_layers.iter().enumerate().find_map(|(rank, layers)| {
+        layers
+            .as_ref()
+            .err()
+            .map(|error| format!("rank {rank}: {error}"))
+    });
+    if let Some(refusal) = refusal {
+        return PlacementPlan {
+            summary: format!("no placement: {refusal}"),
+            expert_layers_resident: None,
+            host_mapped_bytes: Some(host_lower),
+            decided_at_load: true,
+        };
+    }
+    if rank_layers.iter().any(|layers| matches!(layers, Ok(None))) {
+        return PlacementPlan {
+            summary: format!(
+                "ranked hotset or tier plan decided at load; at least {} host-mapped per rank",
+                gib(host_lower)
+            ),
+            expert_layers_resident: None,
+            host_mapped_bytes: Some(host_lower),
+            decided_at_load: true,
+        };
+    }
+    let resident = rank_layers
+        .iter()
+        .filter_map(|layers| match layers {
+            Ok(Some(layers)) => Some(*layers),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(0);
+    PlacementPlan {
+        summary: format!(
+            "at most {resident} of {moe_layers} expert layers in VRAM on every rank; at least {} host-mapped per rank",
+            gib(host_lower)
+        ),
+        expert_layers_resident: Some((resident, moe_layers)),
+        host_mapped_bytes: Some(host_lower),
+        decided_at_load: true,
+    }
+}
+
+pub(crate) fn analyze_expert_parallel(req: &Qwen4EpRequest<'_>) -> ArchFit {
+    match expert_parallel_inventory(req) {
+        Ok(report) => report,
+        // As for one rank: source admission owns hard refusals, and an
+        // unavailable byte inventory is not a capacity refusal.
+        Err(error) => unknown(error),
+    }
+}
+
+fn expert_parallel_inventory(req: &Qwen4EpRequest<'_>) -> Result<ArchFit, String> {
+    let ep = req.ep;
+    if ep < 2 {
+        return Err(format!(
+            "qwen4: expert parallelism needs at least 2 ranks, the plan names {ep}"
+        ));
+    }
+    let stock_mtp = hipfire_loader::admission::resolve_stock_mtp_sidecar(
+        req.hfq,
+        hipfire_config::parse_tri_state(req.params["mtp_mode"].as_str().unwrap_or("auto")),
+    )?
+    .sidecar;
+    // Only the byte census reads this receipt: it is not a shared admission
+    // and it never reaches the wrapper's slab plan.
+    let receipt =
+        hipfire_arch_qwen4::artifact::admit_hfqm_artifact_with(req.hfq, None, stock_mtp.as_ref())
+            .map_err(|error| error.to_string())?;
+    let recipe = &receipt.manifest.identity.recipe;
+    let config = &receipt.config;
+    let bytes_of = |entry: &hipfire_runtime::weight_manifest::WeightEntry| {
+        entry_bytes(req.hfq, recipe, stock_mtp.as_ref(), entry)
+    };
+    if req.rank_devices.len() != ep {
+        return Err(format!(
+            "qwen4: expert parallelism (topology.ep = {ep}) has {} rank devices",
+            req.rank_devices.len()
+        ));
+    }
+    let spans = residency::EpExpertSpans::stride(config.num_experts, ep)?;
+    let (non_expert, layer_experts) =
+        residency::resident_split_ranks(&receipt.manifest.weights, bytes_of, &spans)?;
+    let experts =
+        residency::routed_expert_bytes_ranks(&receipt.manifest.weights, bytes_of, &spans)?;
+    let explicit = residency::expert_vram_layers_from_env()?;
+    let policy = residency::resolve_expert_vram_layers(explicit, || Ok(false))?;
+    let pinned = match policy {
+        Some(residency::ExpertVramLayers::Layers(layers)) => Some(layers),
+        _ => None,
+    };
+    let mut details = Vec::new();
+    let mut notes = Vec::new();
+    if let Some(layers) = pinned {
+        notes.push(format!(
+            "{}={layers} pins trunk layers in VRAM on one rank; an expert-parallel rank's share is decided at load.",
+            residency::EXPERT_VRAM_LAYERS_ENV
+        ));
+        details.push(format!("{}: a layer count is a single-rank pin; an expert-parallel split places a share of every routed stack on each rank (expert_residency.rs:2041-2057,3352-3379).", residency::EXPERT_VRAM_LAYERS_ENV));
+    }
+    let trunk_layers = config.num_hidden_layers;
+    let moe_layers = residency::moe_layer_count(config);
+    notes.push(format!(
+        "Expert parallelism: {ep} ranks, {trunk_layers} trunk layers, {moe_layers} expert layers, {} per rank; the rank device table and peer access are checked at load with the real devices (admission.rs:874-902,904-960).",
+        hipfire_arch_qwen4::weights::Qwen4EpPlacement {
+            rank: 0,
+            ranks: ep,
+        }
+        .local_count(config.num_experts)
+    ));
+    let rank0_index = usize::try_from(req.rank_devices[0]).map_err(|_| {
+        format!(
+            "qwen4: EP rank 0 device {} is out of range",
+            req.rank_devices[0]
+        )
+    })?;
+    let rank0 = req
+        .host
+        .devices
+        .get(rank0_index)
+        .ok_or_else(|| format!("qwen4: EP rank 0 device {rank0_index} is not fitted"))?;
+    let slab_stage = residency::dedicated_slab_stage(
+        residency::expert_stage_placement_enabled(&rank0.arch),
+        matches!(recipe, Qwen4TierRecipe::FlashNextSlab { .. }),
+        true,
+    );
+    let hotset_policy = hotsets::HotsetPolicy::from_env()?;
+    let placement_policy = hotsets::PlacementPolicy::from_env()?;
+    let hotset_budget = hotsets::HotsetBudget::from_env()?;
+    let hotset_env = hotsets::HotsetEnv {
+        gpu_arch: &rank0.arch,
+        unified_memory: rank0.unified_memory,
+        // An expert-parallel rank selects its experts itself, so whole-first
+        // never applies here (expert_hotset.rs:330-352).
+        expert_parallel: true,
+        explicit_vram_layers: explicit.is_some(),
+        source: match recipe {
+            Qwen4TierRecipe::FlashNextPacked { .. } => hotsets::HotsetSource::Aggregate,
+            Qwen4TierRecipe::FlashNextSlab { .. } => hotsets::HotsetSource::SlabArena,
+            Qwen4TierRecipe::StockFp8 => hotsets::HotsetSource::StockFp8,
+            _ => hotsets::HotsetSource::Nonaggregate("not an aggregate MQ4 artifact".into()),
+        },
+    };
+    let whole_first = hotsets::decide_whole_first(placement_policy, &hotset_env, false);
+    let ranked_hotset = whole_first != hotsets::WholeFirstDecision::Active
+        && hotsets::preflight(&hotset_policy, req.hfq.path(), &hotset_env).is_ok();
+    if hotset_budget.is_fixed() {
+        notes.push("A pinned hot-expert budget is never widened or shrunk; whether it applies is decided at load.".into());
+        details.push("Pinned hot-expert budget: never widened or shrunk; applicability, sidecar binding and the live tier-plan budget are decided at load (expert_hotset.rs:113-138; carriers.rs:2106-2262).".into());
+    }
+    if ranked_hotset {
+        notes.push(
+            "A ranked expert hot set applies: the exact hot-expert split is decided at load."
+                .into(),
+        );
+        details.push("Eligible ranked hotset: the per-rank host census below admits arbitrary expert residency and omits nonnegative tier-table and stage charges (carriers.rs:2133-2269).".into());
+    }
+    let per_rank = residency::host_mapped_bytes_ranks(&receipt.manifest.weights, bytes_of, &spans)?;
+    let host_lower = per_rank.iter().try_fold(0u64, |total, &bytes| {
+        total
+            .checked_add(bytes)
+            .ok_or_else(|| "qwen4: expert-parallel host-mapped byte total overflows".to_string())
+    })?;
+    if pinned.is_some() {
+        // A pin is single-rank; with one placement per rank there is no pinned
+        // census to sum, so the host charge is a lower bound decided at load.
+        notes.push(
+            "With a pinned budget the host charge is decided at load for an expert-parallel split."
+                .into(),
+        );
+    }
+    details.push("The per-rank host census is an unpinned whole-layer charge per rank (place_routed_experts for the stride split); every rank pins its own copy in the same host RAM, so the host gate takes the sum over ranks (expert_residency.rs:2044-2057,3711-3734).".into());
+    details.extend(reserve_notes(rank0));
+    let mut findings = Vec::new();
+    let mut rank_layers = Vec::with_capacity(ep);
+    for (rank, &rank_device) in req.rank_devices.iter().enumerate() {
+        let index = usize::try_from(rank_device)
+            .map_err(|_| format!("qwen4: EP rank {rank} device {rank_device} is out of range"))?;
+        let device = req
+            .host
+            .devices
+            .get(index)
+            .ok_or_else(|| format!("qwen4: EP rank {rank} device {index} is not fitted"))?;
+        if device.unified_memory {
+            return Err(format!(
+                "qwen4: expert parallelism (topology.ep = {ep}) needs discrete GPUs; rank {rank}'s device {index} is unified memory"
+            ));
+        }
+        let inv = Inventory {
+            non_expert,
+            experts,
+            layer_experts,
+            trunk_layers,
+            moe_layers,
+            slab_stage,
+            force_auto: explicit == Some(residency::ExpertVramLayers::Auto),
+            all_host: host_lower,
+            pinned_host: None,
+            ranked_hotset,
+        };
+        let decision = match device.free {
+            Some(free) => {
+                let reserve = base_reserve_lb(device, config)?;
+                placement_layers(&inv, free, reserve, None)
+            }
+            None => Err(format!(
+                "rank {rank}'s free device memory is unavailable; expert placement is decided at load"
+            )),
+        };
+        rank_layers.push(decision);
+    }
+    if let Some(rank) = rank_layers
+        .iter()
+        .position(|layers| matches!(layers, Err(_)))
+    {
+        let error = rank_layers[rank]
+            .as_ref()
+            .err()
+            .map(String::clone)
+            .unwrap_or_default();
+        findings.push(Finding::fails(
+            "vram",
+            format!("rank {rank}: {error}"),
+            "more free memory on every rank (a bigger GPU), or, for a rank that cannot hold its share of the hot set, a tier with fewer resident experts and more host RAM",
+        ));
+    }
+    let placement = merge_rank_placements(moe_layers, &rank_layers, host_lower);
+    findings.push(Finding::undetermined(
+        "experts",
+        format!(
+            "decided at load: {ep} ranks each hold one share of the routed experts ({} per rank) below the non-expert weights ({}), so the split depends on the per-rank load reserve; peer access and the device table are checked at load with the real devices",
+            gib(experts),
+            gib(non_expert)
+        ),
+        None,
+    ));
+    let mut report = ArchFit {
+        placement,
+        findings,
+        notes,
+        details,
+    };
+    host_findings(&mut report, host_lower, host_lower, req.host);
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::types::Verdict;
@@ -743,6 +1023,7 @@ mod tests {
     }
 
     /// Optional source census only; never run in the CPU unit-test suite.
+    /// Optional source census only; never run in the CPU unit-test suite.
     #[test]
     #[ignore = "requires the operator's local Flash-Next artifact; reads headers only"]
     fn print_local_flash_next_inventory() {
@@ -763,5 +1044,35 @@ mod tests {
         for note in report.notes {
             eprintln!("{note}");
         }
+    }
+
+    #[test]
+    fn a_layer_is_resident_only_where_every_rank_holds_it() {
+        let plan = merge_rank_placements(48, &[Ok(Some(3)), Ok(Some(2))], 12 * GIB);
+        assert_eq!(plan.expert_layers_resident, Some((2, 48)));
+        assert!(plan.decided_at_load);
+        assert!(plan.summary.starts_with("at most 2 of 48 expert layers"));
+    }
+
+    #[test]
+    fn one_refusing_rank_refuses_the_whole_plan() {
+        let plan = merge_rank_placements(
+            48,
+            &[Ok(Some(3)), Err("cannot fit its share".into())],
+            12 * GIB,
+        );
+        assert_eq!(plan.expert_layers_resident, None);
+        assert!(plan.decided_at_load);
+        assert_eq!(plan.summary, "no placement: rank 1: cannot fit its share");
+    }
+
+    #[test]
+    fn a_tier_plan_rank_leaves_the_split_to_the_load() {
+        let plan = merge_rank_placements(48, &[Ok(Some(3)), Ok(None)], 12 * GIB);
+        assert_eq!(plan.expert_layers_resident, None);
+        assert!(plan.decided_at_load);
+        assert!(plan
+            .summary
+            .starts_with("ranked hotset or tier plan decided at load"));
     }
 }
