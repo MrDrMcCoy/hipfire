@@ -45,8 +45,18 @@ need_reset() {
 }
 
 # A busy GPU with a live serve process belongs to that process. Do not reset.
+# The serve command can spawn a `daemon` child; a stale child outlives a
+# manual kill and still holds VRAM at 0% use. Match it by its executable
+# path, not by its generic name.
 live_serve() {
-    pgrep -f 'hipfire (serve|run)( |$)' >/dev/null 2>&1
+    pgrep -f 'hipfire (serve|run)( |$)' >/dev/null 2>&1 && return 0
+    for exe in /proc/[0-9]*/exe; do
+        target=$(readlink "$exe" 2>/dev/null) || continue
+        case $target in
+            */.hipfire/*|*/hipfire/*|*/hipfire-daemon) return 0 ;;
+        esac
+    done
+    return 1
 }
 
 read_gpu_csv() {

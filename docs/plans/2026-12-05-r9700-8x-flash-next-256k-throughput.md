@@ -517,6 +517,13 @@ this, the systemd start fails before the guard. The same 8 MiB limit is why
 a manual run needs `ulimit -l unlimited` from a login shell with a higher
 hard cap; this session cannot raise it.
 
+The guard's liveness check matches `hipfire serve`/`run` and any process
+whose executable lives under a `hipfire` path. That includes the `daemon`
+child, which outlived a manual server kill and held 240 GB of VRAM at 0%
+use across all eight cards. GPU use alone is not a liveness check. Kill the
+stale child before a start; the guard then reports an alive process instead
+of an idle GPU.
+
 ## 8. DeepSeek V4.1 residency plan
 
 DeepSeek is not servable today. The design target is:
@@ -731,6 +738,8 @@ decode measurements, not full-context throughput.
   `serve --model … --max-seq 262144 --spec off --continuous-batch-size 1`
   with `EP=8`, both peer variables on, `GATHER=0`, `PREFILL_ROWS=4096`,
   `MULTI_SLOT=0` and `HSA_PTR=1`.
+- A compiled fake `daemon` under `/tmp/opencode/hipfire` made `--check`
+  report `serve process is alive` and `--reset` exit 75.
 - `./scripts/no-gpu-ci.sh` passed 1,049 tests and failed three. The same
   three fail on pristine `beta` at `164520f44`: two Qwen4 shadow-plan tests
   in `tests/test_redline_daemon_harness.py` and the gfx12 census hash in

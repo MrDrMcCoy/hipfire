@@ -51,3 +51,9 @@ Qwen3.8-Flash-Next is staged at
 Q8 PLE). Full evidence and the pending experiment matrix:
 `docs/plans/2026-12-05-r9700-8x-flash-next-256k-throughput.md`.
 DeepSeek V4.1 is not staged and has no run.
+
+A stale `daemon` child outlived a manual server kill and held 240 GB of
+VRAM across all eight cards at 0% use. The guard's old liveness check
+matched only `hipfire serve`/`run`, so it reported idle. It now matches
+the `daemon` executable path too. The near-256k request stalled while
+that child was alive; no full-context tok/s is recorded.

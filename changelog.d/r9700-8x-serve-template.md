@@ -13,7 +13,9 @@
   --gpureset` recovers them. Full-context throughput remains open.
 - **Added: a wedge guard.** It refuses to start when a GPU is busy after
   its owner exited, warns on unmeasured kernel parameters, and resets
-  wedged cards when no serve process is alive.
+  wedged cards when no serve process is alive. It matches a `daemon` child
+  by executable path, so a stale child that holds VRAM at 0% use is not
+  reported as idle.
 - **Removed: the R9700 kernel-cmdline helper.** External evidence says
   `amdgpu.mes_log_enable=1` already fixes the MES TLB timeout and does not
   help this host, so the helper wrote unmeasured boot parameters. The
