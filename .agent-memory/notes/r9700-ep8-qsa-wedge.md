@@ -29,8 +29,22 @@ current one-stream ceiling on this host, not an optimal configuration.
 
 The host was rebooted. `NoNewPrivs=0`, `sudo -n true` succeeds, and
 `scripts/serve/r9700-wedge-guard.sh --check` reports all eight GPUs idle.
-No throughput target is measured yet; the fast gathered route is still
-unfixed.
+The 256k target window admits a first token on peer all-reduce; the
+measured short-prompt decode is 3.3 tok/s.
+
+The near-256k prompt (`744,660` bytes, md5 `6009fa593d78483c9daccde5e738f2a3`)
+stalls on the EP8 serve route. The tokenizer mapped it to 219,469 tokens;
+after 19 minutes there was no first token and no HTTP response. GPUs 0 and
+1 stayed busy after the request and server were killed; `rocm-smi -d 0
+--gpureset` and `-d 1 --gpureset` recovered both. Full 256k-context
+inference is not stable yet, and the gathered route is still unfixed.
+
+The serve template now passes `--max-seq`, `--spec off` and
+`--continuous-batch-size 1`, and no `--tp`, `--multi-slot-paged` or swap
+flags. Multi-slot is blocked on EP8, not misconfigured: it requires
+pp=tp=1. Prefix caching is also off. A first-token control at 32k costs
+about 1.7 tok/s; 3.3 tok/s is the current one-stream ceiling, not an
+optimal configuration.
 
 Qwen3.8-Flash-Next is staged at
 `/data/ai/text/qwen3.8-flash-next-hfq-q8ple` (116.7 GiB, MQ4 XTS base +

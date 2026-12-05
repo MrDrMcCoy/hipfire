@@ -6,25 +6,21 @@
 MQ4 XTS + Q8 PLE, 262,144-token context, DeepSeek V4.1 engram/KV residency,
 systemd user unit, GPU-wedge guards, mixed TP/EP and quantization selection.
 
-**Status:** the 256k EP8 path loads through rank 7 with headroom, but it has
-not produced a first token. The 32k EP8 retry reached the first forward on
-both peer paths and wedged a rank; GPUs 1 and 2 stayed busy after the
-process exited, and GPU 2 is still at 100% now. No throughput number is
-claimed. The current blocker is a rank-local first-forward wedge, not a
-capacity shortfall.
+**Status:** the EP8 route loads all eight ranks through the instance
+wrapper. The 32k and 256k short-prompt controls produce first tokens; the
+faster peer transport gives 3.2/3.3 tok/s. A near-256k prompt (219,469
+tokens) stalls after prefill and wedges GPUs 0/1; `rocm-smi -d 0 --gpureset`
+and `-d 1 --gpureset` recover them. Full-context throughput is not stable.
+Multi-slot/hot-swap is unavailable on EP8 (`serve` requires pp=tp=1), and
+`prefix_cache` is false. The host is idle now.
 
-**Resume state (2026-12-05):** the serve template artifacts are committed
-on `fork/r9700-serve-template` (`942ae3ac9`) and pushed to
-`origin`. The host reports
-`sudo: The "no new privileges" flag is set`; `/sys/bus/pci/devices/*/reset`
-is root-only; `rocm-smi -d 2 --gpureset` invokes sudo and fails the same
-way; `systemctl reboot --no-ask-password --no-block` returns
-`Interactive authentication required`. The guard therefore cannot reset
-GPU 2 here, and this shell cannot reboot the host. The next actor must
-reboot from a root-capable context, confirm eight idle GPUs with
-`scripts/serve/r9700-wedge-guard.sh --check`, then start at section 12,
-step 2. Do not run another GPU load before that. No CPU-only step is
-blocked; quantization work may continue.
+**Resume state (2026-12-05):** GPU reset works from this shell:
+`NoNewPrivs:0`, `sudo -n true` succeeds, and `rocm-smi -d <N> --gpureset`
+recovered the wedged GPUs. The serve template artifacts have been corrected
+for `serve`'s 1 TiB swap ceiling and the EP8 single-slot route. The systemd
+wrapper does not pass `--tp`; the `HIPFIRE_TOPOLOGY_EP=8` env is the load
+path. Start at section 12. Do not run a full 256k prompt before the
+single-slot requests in step 4.
 
 ## 1. Host facts
 
@@ -240,18 +236,31 @@ HIPFIRE_EP_PEER_ALLREDUCE=1 HIPFIRE_EP_PEER_ALLREDUCE_DECODE=1 \
 
 The run loaded all eight ranks and produced 16 tokens with
 `ttft=8467.5 ms` and `decode=3.30 tok/s`, with all eight GPUs idle
-afterwards. The target window and the faster peer transport now coexist
-without a wedge. That is 1.94× the RCCL 256k result. It is still below a
+afterwards. The target window and the faster peer transport coexist for
+a short prompt. That is 1.94× the RCCL 256k result. It is still below a
 serving target; the next lever is the gathered prefill route or the
 host/peer topology, not the quantization format or the KV window.
 
-The current ceiling on this host is therefore 3.3 tok/s for one stream.
-Do not call that an optimal-throughput configuration. The 256k capacity
-and the non-wedging route are established; the fast route is not.
+The measured decode with the target window reserved is 3.3 tok/s on an
+83-byte prompt. That is not a full-context decode rate; the KV working set
+in these trials is small. The 256k capacity and the non-wedging route are
+established; the fast route and the full-context rate are not.
 
-## 4. Candidate throughput configuration
+### 3.8 Near-256k prompt on the EP8 serve route
 
-This is the target, not a measured winner:
+A 744,660-byte prompt (md5 `6009fa593d78483c9daccde5e738f2a3`) was sent
+through the EP8 serve route with the gathered gate off and peer on. The QSA
+context mapped up to 219,469 tokens, then the request stopped producing
+output: after 19 minutes, no first token and no HTTP response. GPUs 0 and 1
+stayed busy after the request and server were killed; `rocm-smi -d 0
+--gpureset` and `-d 1 --gpureset` recovered both. The full 256k window
+is admitted, but full-context prefill/decode is not stable; no
+long-context tok/s figure exists.
+
+## 4. Candidate serve configuration
+
+This is the target, not a measured winner. It is one fixed slot: the
+release's multi-slot route refuses an EP8 model (see §5).
 
 ```bash
 export HIPFIRE_TOPOLOGY_EP=8
@@ -259,34 +268,30 @@ export HIPFIRE_EP_PEER_ALLREDUCE=1
 export HIPFIRE_EP_PEER_ALLREDUCE_DECODE=1
 export HIPFIRE_QWEN4_EP_EXPERT_HOTSET=0
 export HIPFIRE_QWEN4_QSA_WMMA_GATHER=0
-export HIPFIRE_SERVE_MULTI_SLOT=1
+export HIPFIRE_PREFILL_CHUNK_ROWS=4096
 
-hipfire serve \
+exec hipfire serve \
   --model /data/ai/text/qwen3.8-flash-next-hfq-q8ple/qwen3.8-flash-next-base.mq4-xts \
   --max-seq 262144 \
   --spec off \
-  --multi-slot-paged \
-  --swap-host-bytes 100000000000 \
-  --swap-disk-bytes 2000000000000 \
-  --swap-dir /var/tmp/hipfire-swap \
-  --continuous-batch-size 8
+  --continuous-batch-size 1
 ```
 
-The profile also exports four process-wide settings that `serve` does not
-accept as flags:
+The instance wrapper passes the process-wide settings. A direct
+`serve --tp 8` is rejected for qwen4: "this model family cannot be
+split across GPUs with --tp 8". The `HIPFIRE_TOPOLOGY_EP=8` route loads
+all eight rank shards (see §3.7). The wrapper, not the flag, is the
+only EP8 entry point in this release.
+
+The profile also exports two settings that `serve` does not accept as
+flags:
 
 - `HIPFIRE_PREFILL_CHUNK_ROWS=4096`: a 4,096-row ordinary prefill on exact
   gfx1201. The arch default is 4,096; the built-in generic value is 512.
 - `HIPFIRE_OFFLOAD_EXEC=pcie`: host-mapped cold weights run on the GPU over
   the link. The alternative is `passback` for a measured CPU split.
-- `HIPFIRE_SERVE_MULTI_SLOT_MAX_SESSIONS=8`: a hard cap of eight session
-  table entries, instead of auto `max(64, 16 × slots)`.
-- `HIPFIRE_SERVE_MULTI_SLOT_SESSION_TTL_SECS=3600`: parked sessions
-  expire after an hour. The built-in value is already 3600.
 
-The first is the main prefill lever. The last two bound parked-session
-memory, but they are the least tested here because the model never reached
-a request.
+The first is the main prefill lever. The second is unmeasured here.
 
 Why these values:
 
@@ -295,20 +300,14 @@ Why these values:
   is slower per token in isolation, but it is the control that tells the
   wedge apart from a peer/collective fault. Do not change KV backend in the
   same trial.
-- `--max-seq 262144` is the target window and fits with +10.42 GiB per rank.
+- `--max-seq 262144` is the target window. The QSA mapping at 180,224
+  tokens is 2,832 MiB per rank, so the window is admitted.
 - `--spec off`: EP refuses MTP, DFlash, DSpark, and n-gram drafting.
-- `--multi-slot-paged`: shared paged KV with prefix sharing and COW. The
-  fixed slab route cannot hold a 256k session cheaply.
-- `--swap-host-bytes 100000000000`: a 256k session is about 19.4 GB
-  resident (303 MiB per 4,096 tokens for all layers); the host tier can
-  park roughly five full sessions. The shipped 16 GiB default parks less
-  than one.
-- `--swap-disk-bytes 2000000000000`: cold parked sessions spill to disk
-  rather than forcing a prefill on every turn. The 8 GiB default is too
-  small for more than one 256k context.
-- `--continuous-batch-size 8`: one lane per GPU for the first pass. A larger
-  value is a later A/B, not a default, because EP8 already has a static
-  expert split.
+- No multi-slot flag: `serve` requires pp=tp=1 for experimental
+  multi-slot, so the 8×R9700 EP8 route cannot park sessions. One fixed
+  slot is the only route in this release (see §5).
+- `--continuous-batch-size 1`: one lane, because only one slot exists.
+  A larger value is a later A/B after upstream multi-slot EP support.
 
 `HIPFIRE_EP_PEER_ALLREDUCE=1` selects the legacy unrooted peer
 all-reduce. RCCL is installed (`/opt/rocm/lib/librccl.so`) and remains
@@ -323,33 +322,42 @@ hotset. Leaving it unset is equivalent, but the explicit value prevents
 a future loader change from applying a sidecar whose placement contract
 differs.
 
-## 5. Session residency and hot swap
+## 5. Session residency and hot swap (blocked on EP8)
 
-The 256k KV working set is about 19.4 GB for one session. The host has
-251 GiB total and 61 GiB free during this run; after the wedged run the
-free figure is not a clean baseline. Plan for:
+The release cannot hot-swap 256k KV contexts on this 8-GPU EP8 route.
+`hipfire serve --multi-slot-paged` with `HIPFIRE_TOPOLOGY_EP=8` fails
+closed:
 
-- one active session per rank set in VRAM;
-- four to five parked sessions in pinned host memory;
-- further parked sessions on disk.
+> experimental multi-slot requires pp=tp=1; multi-slot serve has no backend
+> without its slot engine, so it fails closed instead of serving lazily
 
-Set this in the profile so the service sees it:
+The route also reports `multi_slot:false` and `prefix_cache:false`. There
+is no page-level cold-KV tier and no parked-session path on EP8.
 
-```bash
-HIPFIRE_SERVE_MULTI_SLOT_SESSION_TTL_SECS=3600
-HIPFIRE_SERVE_MULTI_SLOT_MAX_SESSIONS=8
-```
+Measured QSA context mapping on this route: at 180,224 tokens, 2,832 MiB
+target per rank; at 106,496, 1,704 MiB; at 219,469, the run stalled.
+At 256k, extrapolate about 4 GiB per rank, about 32 GiB across eight
+ranks. The host has 249 GiB total, so one slot fits; eight parked slots
+would not.
 
-The built-in auto cap is `max(64, 16 × slots)`, which is larger than the
-host tier can hold, so an explicit cap keeps parked sessions bounded.
-Prefix sharing keeps repeated system prompts from duplicating a 256k prefix;
-without sharing, each session is a full 19.4 GB.
+The plan cannot make hot-swapping work by configuration. The options are:
 
-This is whole-session swapping, not page-level cold-KV demotion. A cold
-KV page tier (hot pages in VRAM, cold pages in host memory, per-request
-swap) does not exist in the EP route. The S1 `session_cache_bytes` host
-snapshot path is disabled under EP because S1 is refused with EP. Treat
-page-level cold KV as a code change, not a config toggle.
+1. Wait for upstream multi-slot support on the EP route, then re-run.
+2. Serve one fixed slot per rank set, with no parked sessions.
+3. Use single-device multi-slot for a small model, not Flash-Next.
+
+The request for many concurrent hot-swapped 256k sessions is blocked by
+the serve implementation; this plan does not satisfy it.
+
+The near-256k request also logged `session cache: skipped <N>-token
+snapshot (budget)` for every 100k+ snapshot. The S1 host snapshot path
+does not keep a long-context snapshot under the current budget. Prefix
+sharing is unavailable on this route (`prefix_cache:false`), so repeated
+system prompts duplicate the prefix.
+
+A cold-KV page tier (hot pages in VRAM, cold pages in host memory,
+per-request swap) does not exist in the EP route. Treat it as a code
+change, not a config toggle.
 
 ## 6. systemd user unit
 
@@ -521,7 +529,8 @@ DeepSeek is not servable today. The design target is:
   pass them back on demand. The existing `offload_passback` route is for
   dense weights and experts, not engram rows.
 - Keep hot KV pages in VRAM and demote cold pages to host memory per
-  session. The current multi-slot route swaps a whole snapshot, not pages.
+  session. The route has no multi-slot or page-level KV, so this is a
+  code change first.
 - The `engram` table must be host-mapped or read through a bounded cache;
   a BF16 engram table does not fit any R9700.
 - A fresh DeepSeek artifact cannot be produced from its GGUF source by
@@ -671,31 +680,33 @@ Stop at the first failed gate. Do not run the next case on a wedged GPU.
    carries `amdgpu.mes_log_enable=1`, which external evidence says fixes
    `INVALIDATE_TLBS` timeouts and did not help here. Confirm `rocm-smi`
    reports 0% on all eight GPUs and no stale process. If a GPU is still
-   busy, run `scripts/serve/r9700-wedge-guard.sh --reset`; without root it
-   returns 75. Do not change the kernel line as a first step.
+   busy, run `scripts/serve/r9700-wedge-guard.sh --reset` from a normal
+   login shell; reset needs root.
 2. **Small-context EP8 control.** 32k, one prompt, `--spec off`, 8 tokens.
    Measure load time and first-token time. If it wedges, capture the GPU
    use map and the kernel-log lines, then stop.
 3. **Disable the gathered QSA WMMA gate.** Repeat the 32k control with
    `HIPFIRE_QWEN4_QSA_WMMA_GATHER=0`. The gate-disabled run produced
-   8 tokens at 1.80 tok/s with no wedge, so the gathered prefill kernel
-   is the wedge and its gfx1201 path needs a separate fast fix; do not
-   promote the fallback as the default. See §3.4.
-4. **256k load.** 256k, one prompt, 8 tokens with the gathered gate
-   disabled. Confirm the rank-7 `loaded` line and first token. Do not
-   run a second model while the first is resident.
-5. **Isolate the collective.** Repeat 32k with
-   `HIPFIRE_EP_PEER_ALLREDUCE=0` and with `1`; a difference names the
-   peer-allreduce path as the wedge source. With `0`, RCCL removed one
-   GPU from the wedge map but not the rank-local wedge.
-6. **Concurrency.** 8 slots, one 256k prompt, then eight 256k prompts.
-   Measure TTFT and decode separately. A 256k prefill is not a short
-   prompt and must not be compared across different prompt bytes.
-7. **Prefix sharing.** Same 256k prefix for eight sessions. Compare
-   resident bytes and TTFT with and without sharing.
-8. **Host swap.** Park four 256k sessions and resume them. Verify the
-   host tier does not OOM and the disk tier does not refill the full
-   context on every turn.
+   8 tokens at 1.80 tok/s with no wedge, so the gathered route is the
+   wedge and its gfx1201 path needs a separate fast fix; do not promote
+   the fallback as the default. See §3.4.
+4. **Full 256k serve trial.** One fixed slot, no multi-slot. Send a
+   near-256k prompt and 8 tokens. Expect a stall. Capture the maximum
+   QSA map; kill the request, then the server. If a GPU stays busy, run
+   `rocm-smi -d 0 --gpureset` and `-d 1 --gpureset`. Do not claim a
+   full-context rate until the request returns. See §3.8.
+5. **Isolate the collective.** With the gathered gate off, compare 32k
+   at `HIPFIRE_EP_PEER_ALLREDUCE=0` and `1`: RCCL gave 1.80 tok/s and
+   the legacy unrooted peer gave 3.20 tok/s. With the gate on, both
+   transports wedged; the gate is the required variable for the peer
+   path. See §3.5.
+6. **Concurrency.** Blocked on this release: one fixed slot is all EP8
+   serve offers. Test one session at a time; test eight sessions only
+   after upstream multi-slot EP support exists. See §5.
+7. **Prefix sharing.** Blocked: `prefix_cache:false` on this route. A
+   same-prefix comparison is a code change, not a config toggle.
+8. **Host swap.** Blocked: multi-slot requires pp=tp=1; the parked-session
+   plan cannot run on EP8. Keep it as an upstream feature request.
 9. **Architecture variants.** Only after the AR path is stable:
    EP4 balanced, EP8 static, `HIPFIRE_QWEN4_TRUNK_TIER=mq6`. The
    architecture or prompt bytes must be recorded with every result.
@@ -705,4 +716,23 @@ Stop at the first failed gate. Do not run the next case on a wedged GPU.
    implementation.
 
 Every timing claim needs a fresh process, interleaved arms, and the
-prompt md5. No tok/s number in this file is a measurement.
+prompt md5. The 32k and 256k figures in §3.4–§3.7 meet those conditions
+on prompt md5 `4800a2ddde4312e40d692bd4d6ac193f`; they are short-prompt
+decode measurements, not full-context throughput.
+
+## 13. Validation record (2026-12-05)
+
+- `bash -n` passes for `scripts/serve/hipfire-serve-instance.sh` and
+  `scripts/serve/r9700-wedge-guard.sh`; `sh -n` passes for the wrapper's
+  `/bin/sh` shell. `shellcheck` is not installed here.
+- `systemd-analyze verify deploy/systemd/hipfire-serve@.service` prints
+  nothing.
+- A fake profile (`XDG_CONFIG_HOME`, fake `HIPFIRE_BIN`) produced exactly
+  `serve --model … --max-seq 262144 --spec off --continuous-batch-size 1`
+  with `EP=8`, both peer variables on, `GATHER=0`, `PREFILL_ROWS=4096`,
+  `MULTI_SLOT=0` and `HSA_PTR=1`.
+- `./scripts/no-gpu-ci.sh` passed 1,049 tests and failed three. The same
+  three fail on pristine `beta` at `164520f44`: two Qwen4 shadow-plan tests
+  in `tests/test_redline_daemon_harness.py` and the gfx12 census hash in
+  `scripts/test-pm-rdna-xml.py`. They are not caused by the serve
+  artifacts.
