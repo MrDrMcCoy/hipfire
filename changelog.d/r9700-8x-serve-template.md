@@ -11,6 +11,9 @@
   about 1.8× and 1.9× the RCCL results. A near-256k prompt (219,469
   tokens) stalls after prefill and wedges GPUs 0/1; `rocm-smi -d 0/1
   --gpureset` recovers them. Full-context throughput remains open.
+- The instance wrapper passes `--idle-timeout 0` from
+  `HIPFIRE_IDLE_TIMEOUT`; without it the default 300 s eviction unloads
+  the model between turns.
 - **Added: a wedge guard.** It refuses to start when a GPU is busy after
   its owner exited, warns on unmeasured kernel parameters, and resets
   wedged cards when no serve process is alive. It matches a `daemon` child

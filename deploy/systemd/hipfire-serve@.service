@@ -32,8 +32,10 @@ TimeoutStopSec=45
 KillMode=control-group
 
 # Page-locked host memory holds the parked KV sessions and the offload
-# passback buffers. The default user limit is far smaller than this.
-LimitMEMLOCK=infinity
+# passback buffers. The user manager hard limit on this host is 8 MiB
+# (8192 KiB), so requesting infinity fails at start. Raise the hard limit
+# (root, limits.conf plus a fresh login) before increasing this value.
+LimitMEMLOCK=8388608
 # 256k sessions use large mappings and many small descriptors.
 LimitNOFILE=1048576
 # Leave room for the desktop and the page cache; the daemon reports OOM

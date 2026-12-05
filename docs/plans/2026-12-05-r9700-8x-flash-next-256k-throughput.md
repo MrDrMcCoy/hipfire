@@ -274,7 +274,8 @@ exec hipfire serve \
   --model /data/ai/text/qwen3.8-flash-next-hfq-q8ple/qwen3.8-flash-next-base.mq4-xts \
   --max-seq 262144 \
   --spec off \
-  --continuous-batch-size 1
+  --continuous-batch-size 1 \
+  --idle-timeout 0
 ```
 
 The instance wrapper passes the process-wide settings. A direct
@@ -308,6 +309,9 @@ Why these values:
   slot is the only route in this release (see §5).
 - `--continuous-batch-size 1`: one lane, because only one slot exists.
   A larger value is a later A/B after upstream multi-slot EP support.
+
+`HIPFIRE_IDLE_TIMEOUT=0` disables the default 300 s idle eviction;
+otherwise a model is unloaded between long-context turns.
 
 `HIPFIRE_EP_PEER_ALLREDUCE=1` selects the legacy unrooted peer
 all-reduce. RCCL is installed (`/opt/rocm/lib/librccl.so`) and remains
@@ -381,7 +385,7 @@ Restart=no
 TimeoutStopSec=45
 KillMode=control-group
 OOMScoreAdjust=-500
-LimitMEMLOCK=infinity
+LimitMEMLOCK=8388608
 LimitNOFILE=1048576
 MemoryMax=90%
 TasksMax=infinity
@@ -390,11 +394,12 @@ TasksMax=infinity
 WantedBy=default.target
 ```
 
-`LimitMEMLOCK=infinity` requires a hard limit that the user may set; the
-current shell reports 8 MiB. If systemd cannot raise it, the unit fails at
-start. Check `systemctl --user show-environment` and the service's
-`LimitMEMLOCK` before enabling the unit. The installer can set
-`DefaultLimitMEMLOCK=infinity` in `/etc/systemd/user.conf` only with root.
+`LimitMEMLOCK=8388608` is the 8 MiB hard limit this host reports
+(`ulimit -Hl`); a start with `LimitMEMLOCK=infinity` fails because the
+user manager cannot exceed its hard limit. To raise the limit, add
+`DefaultLimitMEMLOCK=infinity` in `/etc/systemd/user.conf` and a
+`w00t soft/hard memlock unlimited` line in `/etc/security/limits.d/` as
+root, then log in again. Until then, the unit starts with the 8 MiB cap.
 
 `Restart=no` is deliberate: a restart into a still-wedged GPU would loop,
 and the guard cannot reset without root. A human resets the GPUs and starts

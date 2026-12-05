@@ -36,6 +36,7 @@ profile="$config_home/hipfire/serve/$name.env"
 : "${HIPFIRE_BIN:=$HOME/.hipfire/bin/hipfire}"
 : "${HIPFIRE_PREFILL_CHUNK_ROWS:=4096}"
 : "${HIPFIRE_OFFLOAD_EXEC:=pcie}"
+: "${HIPFIRE_IDLE_TIMEOUT:=0}"
 
 export HIPFIRE_TOPOLOGY_EP
 export HIPFIRE_SERVE_MULTI_SLOT=${HIPFIRE_SERVE_MULTI_SLOT:-0}
@@ -51,4 +52,5 @@ exec "$HIPFIRE_BIN" serve \
     --model "$HIPFIRE_MODEL" \
     --max-seq "$HIPFIRE_MAX_SEQ" \
     --spec off \
-    --continuous-batch-size "$HIPFIRE_BATCH"
+    --continuous-batch-size "$HIPFIRE_BATCH" \
+    --idle-timeout "$HIPFIRE_IDLE_TIMEOUT"
