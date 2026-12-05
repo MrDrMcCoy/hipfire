@@ -865,6 +865,11 @@ pub struct FeatureFlags {
     /// `HIPFIRE_QWEN4_QSA_POOLED_BF16` / `attention.qwen4_qsa_pooled_bf16`
     /// (default on; exact `0` is off): `qsa_pooled_bf16_mirror_enabled`.
     pub qwen4_qsa_pooled_bf16: bool,
+    /// `HIPFIRE_QSA_GATHER_PM` / `attention.qsa_gather_pm` (default on; exact
+    /// `0` is off): run the PeaceMaker builder image on the gathered QSA
+    /// route where it fits. Off selects the hipcc twin, which does not wedge
+    /// gfx1201 on the EP8 route.
+    pub qsa_gather_pm: bool,
     /// `HIPFIRE_QWEN4_MOE_SYM_IU4` / `developer.qwen4_moe_sym_iu4`, typed
     /// boolean: `None` unset (the arch descriptor's `default_requested`), else
     /// the value (`Gpu::qwen4_moe_sym_iu4_requested`).
@@ -1635,6 +1640,7 @@ impl FeatureFlags {
                 != Some("0"),
             qwen4_qsa_pooled_bf16: value("HIPFIRE_QWEN4_QSA_POOLED_BF16").ok().as_deref()
                 != Some("0"),
+            qsa_gather_pm: value("HIPFIRE_QSA_GATHER_PM").ok().as_deref() != Some("0"),
             qwen4_moe_sym_iu4: hipfire_config::typed_developer_bool_value(
                 "HIPFIRE_QWEN4_MOE_SYM_IU4",
                 value("HIPFIRE_QWEN4_MOE_SYM_IU4").ok().as_deref(),
@@ -2495,6 +2501,7 @@ impl FeatureFlags {
             qwen4_moe_ep_a8: None,
             qwen4_qsa_wmma_gather: false,
             qwen4_qsa_pooled_bf16: false,
+            qsa_gather_pm: false,
             qwen4_moe_sym_iu4: None,
             no_device_compiler: false,
             dump_hidden: None,
@@ -5160,6 +5167,7 @@ mod tests {
                 format!("{:?}", f.qwen4_moe_ep_a8),
                 f.qwen4_qsa_wmma_gather.to_string(),
                 f.qwen4_qsa_pooled_bf16.to_string(),
+                f.qsa_gather_pm.to_string(),
                 format!("{:?}", f.qwen4_moe_sym_iu4),
                 f.no_device_compiler.to_string(),
                 format!("{:?}", f.dump_hidden),
@@ -5221,6 +5229,7 @@ mod tests {
             ("kernel.qwen4_moe_ep_a8", Bool(true), "Some(true)"),
             ("attention.qwen4_qsa_wmma_gather", Bool(false), "false"),
             ("attention.qwen4_qsa_pooled_bf16", Bool(false), "false"),
+            ("attention.qsa_gather_pm", Bool(false), "false"),
             ("developer.qwen4_moe_sym_iu4", Bool(false), "Some(false)"),
             ("diagnostic.compiler.no_device_compiler", Bool(true), "true"),
             ("diagnostic.dump_hidden", Str(String::new()), "Some(\"\")"),

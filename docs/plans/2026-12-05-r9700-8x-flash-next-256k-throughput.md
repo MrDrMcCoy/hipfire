@@ -184,11 +184,12 @@ HIPFIRE_EP_PEER_ALLREDUCE=0 HIPFIRE_EP_PEER_ALLREDUCE_DECODE=0 \
 The run loaded all eight ranks and produced 8 tokens with
 `ttft=8828.7 ms` and `decode=1.80 tok/s` on prompt md5
 `4800a2ddde4312e40d692bd4d6ac193f`. The guard reported all eight GPUs
-idle afterwards. The gathered QSA route is the wedge. The last logged
+idle afterwards. Disabling the gathered gate removes the wedge, but §3.9
+shows the wedge belongs to the PeaceMaker builder image rather than the
+gathered algorithm: the hipcc gathered twin runs clean. The last logged
 kernel is the PeaceMaker route `indexed_attention_gathered_wmma_f16_pm_gfx1201`
-(`crates/rdna-compute/src/route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1201.tsv`);
-the hipcc `indexed_attention_gathered_wmma.gfx1201.hip` twin is not proven
-here. The fallback route reaches a first token but is far too slow to
+(`crates/rdna-compute/src/route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1201.tsv`).
+The fallback route reaches a first token but is far too slow to
 serve. The next step is a fast non-wedging path, not promoting the
 fallback.
 
@@ -264,6 +265,42 @@ still 28 min: the memory clock is not the prefill bottleneck. The 32k-ish
 control (24,061 tokens, same pinned clock) prefilled at 173.5 s (~138.7
 token/s) and decoded at 31.8 token/s, so prefill is routed/arithmetic-bound,
 not bandwidth-bound.
+
+### 3.9 Gathered route on with the PM builder image off
+
+The gathered gate was on, as in the default route, and only the PeaceMaker
+builder image was disabled with `HIPFIRE_QSA_GATHER_PM=0`. That selects the
+hipcc `indexed_attention_gathered_wmma.gfx1201.hip` twin in
+`qsa_gathered_wmma` (`crates/rdna-compute/src/tensor_ops.rs`); the flag is a
+typed key now (`attention.qsa_gather_pm`, experimental). The trial ran
+from the systemd unit at `--max-seq 262144`, peer all-reduce on, with a
+70,000-byte prompt (about 24k tokens) and then two short prompts.
+
+| route | prefill (24k) | decode (24k ctx) | decode (short ctx) | wedge |
+|---|---|---|---|---|
+| gathered off (fallback) | 138.7 tok/s | 31.8 tok/s | – | no |
+| gathered on, PM off | 149.4 tok/s | 2.5 tok/s | 14.7 tok/s | no |
+| gathered on, PM on (default) | – | – | – | GPU 2 |
+
+The trial completed at 97.9 s: prefill 85.3 s at 149.4 tok/s, then 32
+thinking tokens at 2.5 tok/s. A short factual prompt decoded at 14.7 tok/s
+and produced coherent text ("The capital of France is Paris, and the
+capital of Japan is Tokyo."). All eight GPUs were idle afterwards, and the
+wedge guard reported no reset needed.
+
+Two results:
+
+- The PM builder image is the wedge, not the gathered kernel. The same
+  gathered algorithm through the hipcc twin runs at 24k context and at
+  short context with no hang and no reset.
+- The PM route is also the fast route. Removing it costs 12.7× decode at
+  24k context (2.5 vs 31.8 tok/s) and buys 7.7% prefill. Prefill is not
+  attention-bound at 24k, so there is nothing to trade.
+
+That closes the gate-versus-PM question: a usable gathered route needs the
+PM builder image fixed, not the gather disabled. Disabling the gather stays
+the serving workaround (peers on), and the PM image is the fast-path fix to
+pursue.
 
 ## 4. Candidate serve configuration
 
@@ -716,9 +753,10 @@ Stop at the first failed gate. Do not run the next case on a wedged GPU.
    use map and the kernel-log lines, then stop.
 3. **Disable the gathered QSA WMMA gate.** Repeat the 32k control with
    `HIPFIRE_QWEN4_QSA_WMMA_GATHER=0`. The gate-disabled run produced
-   8 tokens at 1.80 tok/s with no wedge, so the gathered route is the
-   wedge and its gfx1201 path needs a separate fast fix; do not promote
-   the fallback as the default. See §3.4.
+   8 tokens at 1.80 tok/s with no wedge. §3.9 then shows the wedge is the
+   PeaceMaker builder image and not the gathered algorithm, while removing
+   it costs 12.7× decode. Do not promote the fallback as the default; fix
+   the PM image or leave the gate off with peers on. See §3.4 and §3.9.
 4. **Full 256k serve trial.** One fixed slot through the systemd unit,
    memory clock pinned at 1,258 MHz. Send a near-256k prompt and 16 tokens.
    The server answers HTTP 200/role at 15.0 s; the first content token

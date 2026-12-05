@@ -37,6 +37,10 @@ profile="$config_home/hipfire/serve/$name.env"
 : "${HIPFIRE_PREFILL_CHUNK_ROWS:=4096}"
 : "${HIPFIRE_OFFLOAD_EXEC:=pcie}"
 : "${HIPFIRE_IDLE_TIMEOUT:=0}"
+# The lock dir lives on tmpfs and is gone after a reboot; create it here so a
+# unit start after boot does not fail on a missing lock directory.
+: "${HIPFIRE_LOCK_DIR:=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hipfire}"
+mkdir -p "$HIPFIRE_LOCK_DIR"
 
 export HIPFIRE_TOPOLOGY_EP
 export HIPFIRE_SERVE_MULTI_SLOT=${HIPFIRE_SERVE_MULTI_SLOT:-0}
@@ -46,6 +50,7 @@ export HIPFIRE_QWEN4_EP_EXPERT_HOTSET=${HIPFIRE_QWEN4_EP_EXPERT_HOTSET:-0}
 export HIPFIRE_QWEN4_QSA_WMMA_GATHER=${HIPFIRE_QWEN4_QSA_WMMA_GATHER:-1}
 export HIPFIRE_PREFILL_CHUNK_ROWS
 export HIPFIRE_OFFLOAD_EXEC
+export HIPFIRE_LOCK_DIR
 export HSA_USERPTR_FOR_PAGED_MEM=${HSA_USERPTR_FOR_PAGED_MEM:-1}
 
 exec "$HIPFIRE_BIN" serve \

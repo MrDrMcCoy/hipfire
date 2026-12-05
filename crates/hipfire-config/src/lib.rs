@@ -3539,6 +3539,15 @@ pub static FIELDS: &[ConfigField] = &[
         "Qwen4 QSA prefill attention chunks past the dense route run the gathered F16 WMMA kernels (gfx1151 F32/q8 state, gfx1201 fp8 state; default on); false keeps the hg4 kernel."
     ),
     process_bool_field!(
+        "attention.qsa_gather_pm",
+        "qsa_gather_pm",
+        Attention,
+        true,
+        true,
+        "HIPFIRE_QSA_GATHER_PM",
+        "Qwen4 QSA gathered prefill runs the PeaceMaker builder image where it fits (default on); false runs the hipcc twin of the same gathered algorithm. The PM image wedges gfx1201 (GPU hang) on the EP8 route, so the twin is the servable choice there."
+    ),
+    process_bool_field!(
         "attention.qwen4_qsa_pooled_bf16",
         "qwen4_qsa_pooled_bf16",
         Attention,

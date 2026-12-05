@@ -12245,7 +12245,9 @@ fn qsa_gathered_wmma(
     max_selected: usize,
     arena: Option<&QsaF16ArenaRef<'_>>,
 ) -> HipResult<()> {
-    let pm = qsa_gathered_pm_fits(p);
+    // `attention.qsa_gather_pm=false` runs the hipcc twin of the gathered
+    // algorithm: the PeaceMaker image wedges gfx1201 on the EP8 route.
+    let pm = gpu.flags.qsa_gather_pm && qsa_gathered_pm_fits(p);
     qsa_gathered_wmma_launch_with(gpu, p, end_position, max_selected, pm, arena)
 }
 

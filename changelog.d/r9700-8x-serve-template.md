@@ -19,6 +19,16 @@
   wedged cards when no serve process is alive. It matches a `daemon` child
   by executable path, so a stale child that holds VRAM at 0% use is not
   reported as idle.
+- **Added: lock-directory creation in the instance wrapper.**
+  `HIPFIRE_LOCK_DIR` defaults to `$XDG_RUNTIME_DIR/hipfire` and the
+  wrapper creates it, because the tmpfs path is gone after every reboot
+  and a unit start would otherwise fail on a missing lock directory.
+- **Added: `attention.qsa_gather_pm` (`HIPFIRE_QSA_GATHER_PM`).**
+  `false` runs the hipcc twin of the Qwen4 QSA gathered prefill kernel
+  instead of the PeaceMaker builder image. The PM image is both the
+  fastest decode route (`indexed_attention_gathered_wmma_f16_pm_gfx1201`)
+  and the source of the R9700 EP8 GPU hang, so the twin is the servable
+  choice on that route.
 - **Removed: the R9700 kernel-cmdline helper.** External evidence says
   `amdgpu.mes_log_enable=1` already fixes the MES TLB timeout and does not
   help this host, so the helper wrote unmeasured boot parameters. The

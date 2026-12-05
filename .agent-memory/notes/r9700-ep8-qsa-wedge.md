@@ -11,12 +11,15 @@ logged kernel was `indexed_attention_gathered_wmma_f16_pm_gfx1201`.
 After a clean boot, the same 32k EP8 run with
 `HIPFIRE_QWEN4_QSA_WMMA_GATHER=0` loaded all eight ranks and produced
 8 tokens: `ttft=8828.7 ms`, `decode=1.80 tok/s`. The guard reported all
-eight GPUs idle afterwards. The gathered QSA route is the wedge; the last logged kernel is the
-PeaceMaker route `indexed_attention_gathered_wmma_f16_pm_gfx1201`
-(`crates/rdna-compute/src/route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1201.tsv`),
-not a proven hipcc `.gfx1201.hip` launch. The fallback route reaches a
-first token but is not a throughput path; do not promote it as the
-default.
+eight GPUs idle afterwards. Disabling the gathered gate removes the wedge, and the wedge
+belongs to the PeaceMaker builder image rather than the gathered
+algorithm: with the gather on and `HIPFIRE_QSA_GATHER_PM=0` selecting the
+hipcc twin, the route runs clean (see the PM-off trial below). The last
+logged kernel on the wedged default route is the PeaceMaker route
+`indexed_attention_gathered_wmma_f16_pm_gfx1201`
+(`crates/rdna-compute/src/route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1201.tsv`).
+The fallback route reaches a first token but is not a throughput path; do
+not promote it as the default.
 
 With the gathered gate off, the 256k EP8 window is admitted on both
 transports. RCCL produced 8 tokens at `ttft=8466.0 ms`, `decode=1.70
@@ -47,6 +50,22 @@ prefilled at 173.5 s (~138.7 token/s) and decoded at 31.8 token/s. Prefill
 is routed/arithmetic-bound; the memory clock is not its bottleneck, and the
 256k prefill is still 28 min.
 
+## PM builder image is the wedge
+
+With the gathered route ON (default) and only `HIPFIRE_QSA_GATHER_PM=0`
+(now the typed key `attention.qsa_gather_pm`), which selects the hipcc
+`indexed_attention_gathered_wmma.gfx1201.hip` twin,
+the EP8 unit served a 70,000-byte (~24k token) prompt at `--max-seq 262144`
+with peer all-reduce on. Result: prefill 85.3 s at 149.4 tok/s, then 32
+thinking tokens at 2.5 tok/s, request complete in 97.9 s. All eight GPUs
+idle afterwards, no reset, no wedge. Short factual prompts decode at
+14.7 tok/s and stay coherent.
+
+So the wedge is the PeaceMaker builder image, not the gathered algorithm,
+and the PM image is also the fast path: without it decode at 24k context
+drops from 31.8 to 2.5 tok/s while prefill gains only 7.7%. Disabling the
+gather stays the serving workaround; the PM image is the fast-path fix.
+
 The serve template now passes `--max-seq`, `--spec off` and
 `--continuous-batch-size 1`, and no `--tp`, `--multi-slot-paged` or swap
 flags. Multi-slot is blocked on EP8, not misconfigured: it requires
@@ -58,7 +77,8 @@ Qwen3.8-Flash-Next is staged at
 `/data/ai/text/qwen3.8-flash-next-hfq-q8ple` (116.7 GiB, MQ4 XTS base +
 Q8 PLE). Full evidence and the pending experiment matrix:
 `docs/plans/2026-12-05-r9700-8x-flash-next-256k-throughput.md`.
-DeepSeek V4.1 is not staged and has no run.
+DeepSeek V4.1 is staged as its highest-precision quant; its dtype is not
+confirmed to be BF16, so it is not a BF16 reference.
 
 The unit starts with `LimitMEMLOCK=8388608` (8 MiB) and
 `--idle-timeout 0`; the wrapper pipe stays open so a long prefill is not
