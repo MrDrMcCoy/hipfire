@@ -33,11 +33,14 @@ The 256k target window admits a first token on peer all-reduce; the
 measured short-prompt decode is 3.3 tok/s.
 
 The near-256k prompt (`744,660` bytes, md5 `6009fa593d78483c9daccde5e738f2a3`)
-stalls on the EP8 serve route. The tokenizer mapped it to 219,469 tokens;
-after 19 minutes there was no first token and no HTTP response. GPUs 0 and
-1 stayed busy after the request and server were killed; `rocm-smi -d 0
---gpureset` and `-d 1 --gpureset` recovered both. Full 256k-context
-inference is not stable yet, and the gathered route is still unfixed.
+now completes through the systemd EP8 unit with the gathered gate off and peer
+on. The server answered HTTP 200 and the SSE role event at 125.4 s; prefill
+mapped 219,469 tokens (3,408 MiB per rank) and finished at 2,010.6 s. The
+8-token budget went to thinking, so no content came back. The stop was clean:
+all eight GPUs were idle and the guard needed no reset. The earlier busy GPUs
+0 and 1 were a stale `daemon` child from the manual trial, not this request.
+Full-context prefill is admitted at ~109 token/s; full-context decode is not
+measured and remains unproven.
 
 The serve template now passes `--max-seq`, `--spec off` and
 `--continuous-batch-size 1`, and no `--tp`, `--multi-slot-paged` or swap
@@ -52,8 +55,11 @@ Q8 PLE). Full evidence and the pending experiment matrix:
 `docs/plans/2026-12-05-r9700-8x-flash-next-256k-throughput.md`.
 DeepSeek V4.1 is not staged and has no run.
 
-A stale `daemon` child outlived a manual server kill and held 240 GB of
-VRAM across all eight cards at 0% use. The guard's old liveness check
-matched only `hipfire serve`/`run`, so it reported idle. It now matches
-the `daemon` executable path too. The near-256k request stalled while
-that child was alive; no full-context tok/s is recorded.
+The unit starts with `LimitMEMLOCK=8388608` (8 MiB) and
+`--idle-timeout 0`; the wrapper pipe stays open so a long prefill is not
+killed as idle. The opencode unit's `RestrictNamespaces=yes` and
+`RestrictRealtime=yes` set `PR_SET_NO_NEW_PRIVS`, which blocked `sudo`; both
+are now off and `sudo -n rocm-smi -d N --gpureset` works. A stale `daemon`
+child outlived a manual server kill and held 240 GB of VRAM across all eight
+cards at 0% use; the guard matches that executable too and refuses while it
+lives. The guard reports idle after `systemctl stop` and `--reset` exits 0.

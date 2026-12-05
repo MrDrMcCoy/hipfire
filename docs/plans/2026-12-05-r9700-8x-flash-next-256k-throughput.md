@@ -249,13 +249,16 @@ established; the fast route and the full-context rate are not.
 ### 3.8 Near-256k prompt on the EP8 serve route
 
 A 744,660-byte prompt (md5 `6009fa593d78483c9daccde5e738f2a3`) was sent
-through the EP8 serve route with the gathered gate off and peer on. The QSA
-context mapped up to 219,469 tokens, then the request stopped producing
-output: after 19 minutes, no first token and no HTTP response. GPUs 0 and 1
-stayed busy after the request and server were killed; `rocm-smi -d 0
---gpureset` and `-d 1 --gpureset` recovered both. The full 256k window
-is admitted, but full-context prefill/decode is not stable; no
-long-context tok/s figure exists.
+through the EP8 serve route with the gathered gate off and peer on, from the
+systemd unit. The server answered HTTP 200 and the SSE role event at 125.4 s;
+the QSA context then mapped 219,469 tokens (3,408 MiB per rank) in ordinary
+4,096-row prefill chunks and bound the decode kernels at 2,010.6 s. The
+8-token budget went to thinking tokens, so the response carried no content.
+All eight GPUs were idle after the request and the service stopped cleanly;
+no reset was needed. The earlier manual trial's busy GPUs 0/1 were a stale
+daemon child, not this request. Full-context prefill is admitted and
+finishes, but at ~109 token/s it is not usable; no full-context decode rate
+exists.
 
 ## 4. Candidate serve configuration
 
@@ -462,16 +465,20 @@ continue when only some of the eight GPUs are present. It does not fail a
 service start over an unmeasured kernel parameter or a low shell memlock
 limit; those are warnings, because no evidence says the service is unsafe.
 
-Validation on this host:
+Validation on this host (2026-12-05):
 
-- `--dry-run` passes when all eight GPUs are idle. After the earlier host
-  reboot the eight GPUs were 0% and the dry run exited 0.
-- `--check` now warns about `amdgpu.lockup_timeout`, the disabled MES
-  watchdog and the 8 MiB memlock limit, then returns 75 if a GPU is busy.
-  GPU 2 is still at 100%, so that is the current result.
-- `--reset` cannot run here: `sudo` fails with `The "no new privileges"
-  flag is set` and the sysfs `reset` nodes are root-only. The current
-  GPU 2 state is evidence for the same blocker.
+- `--dry-run` and `--check` pass when all eight GPUs are idle; `--check`
+  prints the three parameter warnings and exits 0.
+- `--reset` with all idle exits 0 and resets nothing. The earlier
+  `no new privileges` blocker is gone after the opencode unit fix and the
+  host reboot; `sudo -n rocm-smi -d N --gpureset` now runs.
+- `systemctl --user start hipfire-serve@qwen38-flash-next-ep8-256k`
+  reports active under the 8 MiB memlock cap and `--idle-timeout 0`.
+- A near-256k prompt then answered HTTP 200/role at 125.4 s, finished
+  prefill at 2,010.6 s and stopped clean with all eight idle (see §3.8).
+  The previous busy GPUs 0/1 were a stale `daemon` child, not a wedge.
+  GPU use alone is not a liveness check; the guard's process check now
+  sees that child.
 
 ### Kernel command line
 
@@ -508,19 +515,19 @@ a control is not evidence.
 
 ### Memlock
 
-The current shell reports `ulimit -l` 8,192 KiB. The unit requests
-`LimitMEMLOCK=infinity`, which a user service can only raise if the user
-manager has a hard limit above 8 MiB. With root, set in
-`/etc/systemd/user.conf`:
+The current shell reports `ulimit -l` 8,192 KiB hard; the unit starts with
+`LimitMEMLOCK=8388608` (8 MiB). A request for `infinity` fails at start
+because a user service cannot exceed its manager's hard limit. With root, set
+in `/etc/systemd/user.conf`:
 
 ```ini
 DefaultLimitMEMLOCK=infinity
 ```
 
 Then run `systemctl --user daemon-reexec` and restart the unit. Without
-this, the systemd start fails before the guard. The same 8 MiB limit is why
-a manual run needs `ulimit -l unlimited` from a login shell with a higher
-hard cap; this session cannot raise it.
+this, the unit stays at the 8 MiB cap; it starts, but a larger pinned
+allocation fails. The same 8 MiB limit is why a manual pinned run needs
+`ulimit -l unlimited` from a login shell with a higher hard cap.
 
 The guard's liveness check matches `hipfire serve`/`run` and any process
 whose executable lives under a `hipfire` path. That includes the `daemon`
@@ -702,11 +709,12 @@ Stop at the first failed gate. Do not run the next case on a wedged GPU.
    8 tokens at 1.80 tok/s with no wedge, so the gathered route is the
    wedge and its gfx1201 path needs a separate fast fix; do not promote
    the fallback as the default. See §3.4.
-4. **Full 256k serve trial.** One fixed slot, no multi-slot. Send a
-   near-256k prompt and 8 tokens. Expect a stall. Capture the maximum
-   QSA map; kill the request, then the server. If a GPU stays busy, run
-   `rocm-smi -d 0 --gpureset` and `-d 1 --gpureset`. Do not claim a
-   full-context rate until the request returns. See §3.8.
+4. **Full 256k serve trial.** One fixed slot through the systemd unit.
+   Send a near-256k prompt and 8 tokens. The server answers HTTP 200/role
+   at 125.4 s, finishes prefill at 2,010.6 s (219,469 tokens), then the
+   8-token budget is all thinking and carries no content. The stop is clean
+   and leaves all eight GPUs idle; do not reset. This is a prefill result,
+   not a full-context decode rate. See §3.8.
 5. **Isolate the collective.** With the gathered gate off, compare 32k
    at `HIPFIRE_EP_PEER_ALLREDUCE=0` and `1`: RCCL gave 1.80 tok/s and
    the legacy unrooted peer gave 3.20 tok/s. With the gate on, both
@@ -740,11 +748,17 @@ decode measurements, not full-context throughput.
 - `systemd-analyze verify deploy/systemd/hipfire-serve@.service` prints
   nothing.
 - A fake profile (`XDG_CONFIG_HOME`, fake `HIPFIRE_BIN`) produced exactly
-  `serve --model … --max-seq 262144 --spec off --continuous-batch-size 1`
-  with `EP=8`, both peer variables on, `GATHER=0`, `PREFILL_ROWS=4096`,
-  `MULTI_SLOT=0` and `HSA_PTR=1`.
-- A compiled fake `daemon` under `/tmp/opencode/hipfire` made `--check`
-  report `serve process is alive` and `--reset` exit 75.
+  `serve --model … --max-seq 262144 --spec off --continuous-batch-size 1
+  --idle-timeout 0` with `EP=8`, both peer variables on, `GATHER=0`,
+  `PREFILL_ROWS=4096`, `MULTI_SLOT=0` and `HSA_PTR=1`.
+- `systemctl --user start hipfire-serve@qwen38-flash-next-ep8-256k`
+  reported active with `LimitMEMLOCK=8388608` and logged
+  `idle eviction: off (--idle-timeout=0)`.
+- A near-256k prompt over HTTP against that unit returned HTTP 200 and the
+  SSE role event at 125.4 s; QSA mapped 219,469 tokens and prefill ended
+  at 2,010.6 s with 0 content tokens. `systemctl --user stop` then left
+  all eight GPUs idle and `scripts/serve/r9700-wedge-guard.sh --check`
+  exited 0.
 - `./scripts/no-gpu-ci.sh` passed 1,049 tests and failed three. The same
   three fail on pristine `beta` at `164520f44`: two Qwen4 shadow-plan tests
   in `tests/test_redline_daemon_harness.py` and the gfx12 census hash in
