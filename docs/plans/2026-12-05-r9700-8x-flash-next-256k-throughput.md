@@ -138,7 +138,8 @@ The peer path wedged GPUs 1 and 2; the RCCL path wedged GPU 2 only.
 What is established: 32k reaches the first forward and can wedge one rank
 on either peer path, and the host needs a reboot to clear the busy GPU.
 What is not established: a first token at 32k, and whether the gathered
-WMMA path is the wedge.
+WMMA path is the wedge. The clean-boot gate-disabled trial in §3.4 answers
+the second question.
 
 ### 3.2 256k EP8: load reaches rank 7, then expires
 
@@ -173,6 +174,23 @@ The 256k capacity case is open, not disproved.
   with peer access between every pair. Mixed TP + EP is not admitted by the
   current carrier, so any TP2/TP4 proposal needs a carrier change first.
 - Qwen4 EP ranks use `QSA context` (paged VMM KV), not the full-slab KV path.
+
+### 3.4 32k EP8 with the gathered QSA WMMA gate disabled
+
+```bash
+HIPFIRE_TOPOLOGY_EP=8 HSA_USERPTR_FOR_PAGED_MEM=1 \
+HIPFIRE_QWEN4_QSA_WMMA_GATHER=0 \
+HIPFIRE_EP_PEER_ALLREDUCE=0 HIPFIRE_EP_PEER_ALLREDUCE_DECODE=0 \
+  hipfire run … --max-seq 32768 --spec off -n 8 --stats
+```
+
+The run loaded all eight ranks and produced 8 tokens with
+`ttft=8828.7 ms` and `decode=1.80 tok/s` on prompt md5
+`4800a2ddde4312e40d692bd4d6ac193f`. The guard reported all eight GPUs
+idle afterwards. The gathered QSA WMMA kernel is the wedge, but the
+fallback route is far too slow to serve. The next step is a fast
+non-wedging path, not promoting the fallback; the 256k load remains
+open.
 
 ## 4. Candidate throughput configuration
 
@@ -600,12 +618,13 @@ Stop at the first failed gate. Do not run the next case on a wedged GPU.
    Measure load time and first-token time. If it wedges, capture the GPU
    use map and the kernel-log lines, then stop.
 3. **Disable the gathered QSA WMMA gate.** Repeat the 32k control with
-   `HIPFIRE_QWEN4_QSA_WMMA_GATHER=0`. If the first token appears, the
-   gathered prefill kernel is the wedge and its gfx1201 path needs a
-   separate fix; do not promote the fallback as the default.
-4. **256k load.** 256k, one prompt, 8 tokens. Confirm the rank-7
-   `loaded` line and first token. Do not run a second model while the
-   first is resident.
+   `HIPFIRE_QWEN4_QSA_WMMA_GATHER=0`. The gate-disabled run produced
+   8 tokens at 1.80 tok/s with no wedge, so the gathered prefill kernel
+   is the wedge and its gfx1201 path needs a separate fast fix; do not
+   promote the fallback as the default. See §3.4.
+4. **256k load.** 256k, one prompt, 8 tokens with the gathered gate
+   disabled. Confirm the rank-7 `loaded` line and first token. Do not
+   run a second model while the first is resident.
 5. **Isolate the collective.** Repeat 32k with
    `HIPFIRE_EP_PEER_ALLREDUCE=0` and with `1`; a difference names the
    peer-allreduce path as the wedge source. With `0`, RCCL removed one
