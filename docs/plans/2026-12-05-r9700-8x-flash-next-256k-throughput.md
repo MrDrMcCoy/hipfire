@@ -14,10 +14,14 @@ claimed. The current blocker is a rank-local first-forward wedge, not a
 capacity shortfall.
 
 **Resume state (2026-12-05):** the serve template artifacts are committed
-on `fork/r9700-serve-template` (`ce43bdbde`). The host reports
+on `fork/r9700-serve-template` (`942ae3ac9`) and pushed to
+`origin`. The host reports
 `sudo: The "no new privileges" flag is set`; `/sys/bus/pci/devices/*/reset`
-is root-only, so the guard cannot reset GPU 2 here. The next actor must
-reboot the host, confirm eight idle GPUs with
+is root-only; `rocm-smi -d 2 --gpureset` invokes sudo and fails the same
+way; `systemctl reboot --no-ask-password --no-block` returns
+`Interactive authentication required`. The guard therefore cannot reset
+GPU 2 here, and this shell cannot reboot the host. The next actor must
+reboot from a root-capable context, confirm eight idle GPUs with
 `scripts/serve/r9700-wedge-guard.sh --check`, then start at section 12,
 step 2. Do not run another GPU load before that. No CPU-only step is
 blocked; quantization work may continue.
