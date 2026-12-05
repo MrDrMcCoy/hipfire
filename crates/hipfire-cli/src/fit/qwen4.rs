@@ -274,6 +274,55 @@ fn unknown(detail: impl Into<String>) -> ArchFit {
     }
 }
 
+/// The expert layers this device keeps in VRAM, from the exact inventory: a
+/// bound for every policy except an exact pinned prefix, `None` for a tier plan.
+fn placement_layers(
+    inv: &Inventory,
+    free: u64,
+    reserve_lb: u64,
+    pinned: Option<usize>,
+) -> Result<Option<usize>, String> {
+    if inv.ranked_hotset {
+        // Do not apply slab/whole-layer stage charges to a tier plan.
+        // Zero-stage PlacementCharges is also a lower bound for ranked
+        // placement, which charges tables and its own stage on top.
+        let charges = residency::PlacementCharges::new(inv.layer_experts, false)?;
+        residency::auto_placement_layers(
+            free,
+            inv.non_expert,
+            inv.layer_experts,
+            inv.trunk_layers,
+            reserve_lb,
+            &charges,
+        )?;
+        return Ok(None);
+    }
+    if pinned.is_some() || inv.force_auto {
+        let charges = residency::PlacementCharges::new(
+            inv.layer_experts,
+            pinned.is_none() && inv.slab_stage,
+        )?;
+        let bound = residency::auto_placement_layers(
+            free,
+            inv.non_expert,
+            inv.layer_experts,
+            inv.trunk_layers,
+            reserve_lb,
+            &charges,
+        )?;
+        return Ok(Some(pinned.unwrap_or(bound).min(inv.trunk_layers)));
+    }
+    residency::incumbent_placement_layers(
+        free,
+        inv.non_expert,
+        inv.experts,
+        inv.layer_experts,
+        inv.trunk_layers,
+        reserve_lb,
+        inv.slab_stage,
+    )
+}
+
 fn decide(
     inv: &Inventory,
     device: &FitDevice,
@@ -309,48 +358,7 @@ fn decide(
         }
         return report;
     }
-    let layers = (|| {
-        if inv.ranked_hotset {
-            // Do not apply slab/whole-layer stage charges to a tier plan.
-            // Zero-stage PlacementCharges is also a lower bound for ranked
-            // placement, which charges tables and its own stage on top.
-            let charges = residency::PlacementCharges::new(inv.layer_experts, false)?;
-            residency::auto_placement_layers(
-                free,
-                inv.non_expert,
-                inv.layer_experts,
-                inv.trunk_layers,
-                reserve_lb,
-                &charges,
-            )?;
-            return Ok(None);
-        }
-        if pinned.is_some() || inv.force_auto {
-            let charges = residency::PlacementCharges::new(
-                inv.layer_experts,
-                pinned.is_none() && inv.slab_stage,
-            )?;
-            let bound = residency::auto_placement_layers(
-                free,
-                inv.non_expert,
-                inv.layer_experts,
-                inv.trunk_layers,
-                reserve_lb,
-                &charges,
-            )?;
-            return Ok(Some(pinned.unwrap_or(bound).min(inv.trunk_layers)));
-        }
-        residency::incumbent_placement_layers(
-            free,
-            inv.non_expert,
-            inv.experts,
-            inv.layer_experts,
-            inv.trunk_layers,
-            reserve_lb,
-            inv.slab_stage,
-        )
-    })();
-    let layers = match layers {
+    let layers = match placement_layers(inv, free, reserve_lb, pinned) {
         Ok(layers) => layers,
         Err(error) => {
             let mut report = unknown("expert placement cannot fit its lower-bound reserve");
