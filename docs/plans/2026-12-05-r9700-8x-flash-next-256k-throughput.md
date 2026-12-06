@@ -859,3 +859,32 @@ Action: raise `configs/serve/qwen3.8-flash-next-ep8-256k.env` and the unit
 wrapper to `HIPFIRE_PREFILL_CHUNK_ROWS=24576` (keep 4096 as the short-prompt
 floor only if a future load cannot admit the larger chunk: the rung search
 falls back by itself). Re-pin the 256k timing row to 24576 rows.
+
+### The unit route at 24,576 rows (2026-12-05)
+
+The installed profile and unit carry `HIPFIRE_PREFILL_CHUNK_ROWS=24576`. Start
+it with `systemctl --user start hipfire-serve@qwen38-flash-next-ep8-256k` after
+installing `configs/serve/qwen3.8-flash-next-ep8-256k.env` as
+`~/.config/hipfire/serve/qwen38-flash-next-ep8-256k.env`.
+
+The unit then logs `prefill chunk: 24576 rows (requested 24576)`, the serve
+process reports `Max locked memory unlimited unlimited`, and the same near-256k
+prompt (213,491 tokens) reaches its first token at 345.7 s: 621.1 token/s
+prefill, 16 tokens, `finish_reason: length`, all eight GPUs idle after
+`hipfire stop`.
+
+`LimitMEMLOCK=infinity` in a unit is clamped to the user manager's inherited
+hard limit. The systemd manager on this host carried the 8 MiB built-in
+(`DefaultLimitMEMLOCK=8M`, logind and the user manager at 8,388,608 bytes),
+so the unit saw 8 MiB even when it requested infinity. Raising the user
+manager's hard limit (`prlimit --pid <user manager> --memlock=unlimited:unlimited`)
+and persisting `DefaultLimitMEMLOCK=infinity` in
+`/etc/systemd/system.conf.d/zz-memlock.conf` makes the request effective
+after `systemctl daemon-reexec`. The guard warns on the asker shell's limit,
+not on the unit's: a check from a shell started before the change still
+reports 8 MiB.
+
+The load logs `kernels: WARNING unplanned kernel qwen4_moe_sym_check_gfx1201`
+(and `qwen4_mq6_sym_check_gfx1201`) bound lazily during load on the predicted
+fallback route plan. The route runs; the warning is a plan gap for the
+symmetry-check kernels, not a wedge. Do not treat it as a failure.

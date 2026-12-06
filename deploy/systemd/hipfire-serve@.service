@@ -32,10 +32,13 @@ TimeoutStopSec=45
 KillMode=control-group
 
 # Page-locked host memory holds the parked KV sessions and the offload
-# passback buffers. The user manager hard limit on this host is 8 MiB
-# (8192 KiB), so requesting infinity fails at start. Raise the hard limit
-# (root, limits.conf plus a fresh login) before increasing this value.
-LimitMEMLOCK=8388608
+# passback buffers. The user manager's hard limit is what decides: systemd
+# clamps a unit value to the manager's inherited limit, logging no refusal.
+# This host's logind carries the 8 MiB built-in, so the request below is
+# clamped to 8 MiB until `/etc/systemd/system.conf.d/` raises
+# `DefaultLimitMEMLOCK` and the user manager restarts. The measured EP8
+# route loads and prefills within the 8 MiB clamp; the guard only warns.
+LimitMEMLOCK=infinity
 # 256k sessions use large mappings and many small descriptors.
 LimitNOFILE=1048576
 # Leave room for the desktop and the page cache; the daemon reports OOM

@@ -17,6 +17,11 @@
 - **Changed: the wrapper and the env profile request
   `HIPFIRE_PREFILL_CHUNK_ROWS=24576`.** The attach falls back to a smaller
   rung by itself when a load cannot admit the larger chunk.
+- **Changed: the unit requests `LimitMEMLOCK=infinity`.** The user
+  manager clamps that to its inherited hard limit (8 MiB until
+  `DefaultLimitMEMLOCK=infinity` lands in `/etc/systemd/system.conf.d/` and
+  the manager restarts); on this host it now reports unlimited and the
+  256k route reaches its first token at 345.7 s.
 - The instance wrapper passes `--idle-timeout 0` from
   `HIPFIRE_IDLE_TIMEOUT`; without it the default 300 s eviction unloads
   the model between turns.
