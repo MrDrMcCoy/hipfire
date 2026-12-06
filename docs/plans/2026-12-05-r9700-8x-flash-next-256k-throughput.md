@@ -1010,3 +1010,41 @@ tokens a step against our 1 (3.26x). `1.9 x 3.26 = 6.2`.
 
 Order: MTP-3 width, then the grouped MoE decode GEMM, then replay on the
 multi-device route.
+
+## 15. DFlash 2 drafter: built, measured on one card, refused on EP8
+
+The HF DFlash 2 draft (`incoai/Qwen3.8-Flash-Next-DFlash2`) is now staged
+and converted: `dflash_convert --mq4v2` reads the 1.2 GB BF16 safetensors
+(81 tensors, 0.603 B params) and writes
+`dflash2.mq4v2.hfq` (483.87 MiB, block 8, target layers [5, 15, 25, 35, 45],
+hidden 5 x 2560) beside the base in the `-hfq-q8ple` directory.
+
+**One card (gfx1201, `topology.ep = 1`, host-placed experts, D2 default),
+24k prompt, 160 tokens, thinking off:**
+
+| Drafter | tau | decode tok/s | TTFT |
+|---|---|---|---|
+| DFlash 2 (`--spec dflash --model-draft dflash2.mq4v2.hfq`) | 3.08 | 29.4 | 6.80 s |
+| MTP (`--spec mtp`, K auto) | 4.13 | 35.1 | 6.55 s |
+| AR (`--spec off`) | - | crashed | - |
+
+So on the route that admits it, DFlash 2 trails the native MTP on both
+acceptance and step time: a block of 8 draft tokens at tau 3.08 does not beat
+the MTP head's 4.13 on this trunk. The single-card prefill (24k in 6.8 s,
+about 3,530 tok/s) is the D2 host-placed-expert route, not the EP8 one.
+
+**`--spec off` on one card crashed** in the retained (Redline) replay:
+`Qwen4 retained replay failed: HSA ...` then `GPU memory fault (HIP error 700)`
+after `Qwen4 GPU forward invalid input`. GPUs idle afterwards, no wedge, no
+reset needed. This needs a fix before AR is a usable single-card baseline.
+
+**EP8 refuses DFlash by policy, not by primitive** (`carriers.rs`
+`qwen4_ep_option_refusal`): expert parallelism admits native MTP only, because
+the drafter is the single-device program. DSpark and n-gram are refused the
+same way. The EP8 work item is therefore a replicated DFlash 2 drafter: one
+drafter copy per rank (483 MiB), per-rank target-layer capture (the dense
+layers are replicated and the MoE result is gathered to every rank, so captures
+are identical), and an EP verify at `dflash_block <= 4` so the verify window
+fits the EP row window native MTP already uses. Draft tokens are deterministic
+across ranks, so the replicated drafter is sound if the verify stays at or below
+that window; wider proposals need a wider EP verify first.

@@ -26,8 +26,12 @@ profile="$config_home/hipfire/serve/$name.env"
     exit 78
 }
 
-# The profile is trusted user configuration, not request input.
+# The profile is trusted user configuration, not request input. Everything
+# it defines must reach the daemon, so export the whole file: a plain
+# `VAR=value` in a sourced file is a shell variable, not an env var.
+set -a
 . "$profile"
+set +a
 
 : "${HIPFIRE_MODEL:?HIPFIRE_MODEL is required in $profile}"
 : "${HIPFIRE_MAX_SEQ:=262144}"
