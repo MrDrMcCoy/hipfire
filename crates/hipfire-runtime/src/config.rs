@@ -90,9 +90,10 @@ impl AttachedDraft {
 /// (no drafter), and with a DFlash drafter ([`AttachedDraft::Dflash`]) only for
 /// symmetric MQ4G256V2 ([`dflash_pm4_weights_qualified`]): its
 /// retained PM4 decode tape is byte-identical to the HIP AR graph. Qwen4
-/// (Flash-Next) on exact gfx1201 is admitted the same way but with no drafter
-/// only (a native MTP head is a drafter, so only an MTP-off load replays),
-/// byte-identical greedy text to the HIP graph.
+/// (Flash-Next) on exact gfx1201 has no automatic cell: its one-row AR
+/// tape does not replay yet (see below), so only an explicit
+/// `replay.backend = "redline"` selects it; with a drafter it was never
+/// admitted anyway.
 /// The symmetric-expert A3B SKU (`qwen3_5_moe`, [`RouteSku::Mq4rs`]) on exact gfx1100 or
 /// gfx1201 (`A3B_MQ4RS_RETAINED_ARCHES`) is admitted the same way (single
 /// GPU, no drafter, PM4 transport), with greedy ids identical to the HIP route
@@ -138,6 +139,17 @@ pub fn retained_redline_default(
     {
         return false;
     }
+    // Qwen4 (Flash-Next) one-row AR: the recorded body's first replayed
+    // packet never completed on gfx1201 (`hipfire run <qwen3.8-flash-next-base
+    // .mq4-xts> "Say ok" --spec off`: 967 dispatches, 973 captured launches,
+    // then HIPFIRE_REDLINE_QUEUE_TIMEOUT and HIP error 700). The same load
+    // answers under HIPFIRE_REPLAY_BACKEND=hip, with the gathered QSA PM image
+    // on and off and at QSA fp8 and QSA q8 K/V, so the one-row tape is the
+    // difference: no automatic cell until it replays. `replay.backend =
+    // "redline"` still selects it. A drafter keeps the load on its own route.
+    if model_arch.eq_ignore_ascii_case("qwen4") && !has_drafter {
+        return false;
+    }
     // HIPF-254: recording a Qwen4 body closes the eager-only QSA split-KV decode
     // attention (gfx1100/gfx1151), so the replay differs from default HIP and
     // measured ~5-8% slower on gfx1151. Lift only with a perf A/B that wins.
@@ -174,9 +186,6 @@ pub fn retained_redline_default(
                 _ => false,
             }
         {
-            return true;
-        }
-        if model_arch.eq_ignore_ascii_case("qwen4") && !has_drafter {
             return true;
         }
     }
@@ -802,11 +811,64 @@ mod tests {
     }
 
     #[test]
-    fn expert_parallel_never_admits_retained_redline() {
-        let fn_xts = "/models/qwen3.8-flash-next-gptq3.mq4";
-        assert!(redline_with_ep(
+    fn qwen4_ar_never_takes_the_retained_default() {
+        // Reproduced on gfx1201: `hipfire run <qwen3.8-flash-next-base.mq4-xts>
+        // "Say ok" --spec off` recorded the one-row AR body (967 dispatches,
+        // 973 captured launches) and the first replayed packet never completed
+        // (HIPFIRE_REDLINE_QUEUE_TIMEOUT, then HIP error 700). The same load
+        // answers under HIPFIRE_REPLAY_BACKEND=hip, with the gathered QSA PM
+        // image on and off, and at QSA fp8 and QSA q8 K/V, so the retained
+        // one-row tape is the difference. A Qwen4 load never takes this cell
+        // automatically until the tape replays; `replay.backend = redline`
+        // still selects it, and a drafter was never admitted here anyway.
+        for path in [
+            "/models/qwen3.8-flash-next-base.mq4-xts",
+            "/models/fn.mq4r",
+            "/models/plain.bin",
+        ] {
+            assert!(
+                !retained_redline_default("gfx1201", "qwen4", path, 1, 1, D::None),
+                "{path} took the retained default"
+            );
+        }
+        // The MQ4R-route cell with a drafter keeps its previous admission.
+        assert!(retained_redline_default(
             "gfx1201",
             "qwen4",
+            "/models/fn.mq4r",
+            1,
+            1,
+            D::Other
+        ));
+        // Every other gfx1201 cell is unchanged.
+        assert!(retained_redline_default(
+            "gfx1201",
+            "qwen3_5",
+            "/models/plain.bin",
+            1,
+            1,
+            D::None
+        ));
+    }
+
+    #[test]
+    fn expert_parallel_never_admits_retained_redline() {
+        let fn_xts = "/models/qwen3.8-flash-next-gptq3.mq4";
+        // A Qwen4 AR load never takes the automatic retained default until
+        // the one-row tape replays (see
+        // `qwen4_ar_never_takes_the_retained_default`).
+        assert!(!redline_with_ep(
+            "gfx1201",
+            "qwen4",
+            fn_xts,
+            1,
+            1,
+            1,
+            D::None
+        ));
+        assert!(redline_with_ep(
+            "gfx1201",
+            "qwen3_5",
             fn_xts,
             1,
             1,
@@ -1290,7 +1352,9 @@ mod tests {
     #[test]
     fn qwen4_redline_default_requires_gfx1201_single_gpu_without_mtp() {
         let fn_xts = "/models/qwen3.8-flash-next-gptq3.mq4";
-        assert!(retained_redline_default(
+        // A Qwen4 AR load never takes the automatic retained default until
+        // the one-row tape replays (`qwen4_ar_never_takes_the_retained_default`).
+        assert!(!retained_redline_default(
             "gfx1201",
             "qwen4",
             fn_xts,
@@ -1333,7 +1397,9 @@ mod tests {
             ));
         }
         // HIPF-254: a Flash-Next `.mq4r` stays on HIP on gfx1100/gfx1151; the
-        // extension route still admits it on gfx1201 and admits other archs.
+        // extension route admits it on gfx1201 for a load with a drafter only
+        // (the AR cell is refused, s. the reproduced one-row tape crash), and
+        // admits other archs.
         let fn_mq4r = "/models/qwen3.8-flash-next.mq4r";
         for gpu_arch in ["gfx1100", "gfx1151"] {
             assert!(!retained_redline_default(
@@ -1353,13 +1419,21 @@ mod tests {
                 D::None
             ));
         }
-        assert!(retained_redline_default(
+        assert!(!retained_redline_default(
             "gfx1201",
             "qwen4",
             fn_mq4r,
             1,
             1,
             D::None
+        ));
+        assert!(retained_redline_default(
+            "gfx1201",
+            "qwen4",
+            fn_mq4r,
+            1,
+            1,
+            D::Other
         ));
     }
 
@@ -1386,7 +1460,7 @@ mod tests {
             ("gfx1100", "qwen3_5", None, mq3_asym, &[D::None, D::Dflash]),
             ("gfx1100", "qwen3_5", None, unqualified, &[]),
             ("gfx1151", "qwen3_5", None, mq4, &[]),
-            ("gfx1201", "qwen4", None, None, &[D::None]),
+            ("gfx1201", "qwen4", None, None, &[]),
             ("gfx1201", "qwen3_6_moe", Some(RouteSku::Mq4r), None, &KINDS),
             (
                 "gfx1201",

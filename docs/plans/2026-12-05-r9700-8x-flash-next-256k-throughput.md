@@ -1036,7 +1036,8 @@ about 3,530 tok/s) is the D2 host-placed-expert route, not the EP8 one.
 **`--spec off` on one card crashed** in the retained (Redline) replay:
 `Qwen4 retained replay failed: HSA ...` then `GPU memory fault (HIP error 700)`
 after `Qwen4 GPU forward invalid input`. GPUs idle afterwards, no wedge, no
-reset needed. This needs a fix before AR is a usable single-card baseline.
+reset needed. See §17: the automatic retained default is now fail-closed for a
+Qwen4 AR load, so the AR baseline runs on HIP.
 
 **EP8 refuses DFlash by policy, not by primitive** (`carriers.rs`
 `qwen4_ep_option_refusal`): expert parallelism admits native MTP only, because
@@ -1073,3 +1074,66 @@ only refuses DSpark speculation (line 244) — and the existing `load_dspark`
 paths are DeepSeek V4 and Inkling2 only. DSpark on Qwen3.8-Flash-Next is a
 new loader + selector (markov head, confidence head, `main_proj`), not an
 artifact drop-in. Work item, not a measurement.
+
+## 17. The retained AR tape does not replay on this artifact (2026-12-06)
+
+Upstream `1464c2f74` armed the Qwen4 plain-AR retained body for every pinned
+production profile and measured 72.55 -> 109.76 tok/s on the 35B-A3B profile
+at ctx 128. On this host, the Flash-Next MQ4-XTS base plus Q8 PLE rows takes
+the same cell and **fails at the first replayed packet**:
+
+```
+[redline] enabling fail-closed retained default on gfx1201
+         (model_arch=qwen4, drafter=off, transport=pm4)
+[redline] qwen4 capture census: computed=973 recorded=973 unique_kernels=28
+          sequence_hash=0631faec266c55ed
+[redline] PM4 tape binding layouts: launches=967 typed=973 untyped=0
+[redline] qwen4 retained body prepared: transport=pm4 dispatches=967
+HIPFIRE_REDLINE_QUEUE_TIMEOUT ... queue_id=5 active=false
+                          read_index=0 write_index=1 depth=1 last_packet_id=0
+hipfire: GPU memory fault (HIP error 700) ... qwen4_ar forward_token decode
+  failed: ... Qwen4 retained replay failed: HSA signal ... did not complete
+  within 5s (reset_qwen4_recurrent: ... hipMemsetAsync: an illegal memory
+  access was encountered)
+```
+
+`read_index=0 write_index=1` says exactly one packet was written and none
+completed: the first replayed dispatch never signalled. The following
+`hipMemsetAsync` then reports the fault the queue left behind.
+
+What it is not:
+
+- Not the gathered QSA PeaceMaker image. The same crash happens with
+  `HIPFIRE_QSA_GATHER_PM=0`; the hipcc gather twin binds lazily and both do
+  `indexed_attention_kv_f16vb_fp8` and `indexed_attention_gathered_wmma_f16`.
+- Not the KV storage. `HIPFIRE_KV_MODE=q8` crashes identically.
+- Not the prompt or context. A 1-token `Say ok` prompt at `--max-seq 4096`
+  crashes the same way, so no prefill geometry is involved.
+- Not the transport choice. `HIPFIRE_REPLAY_BACKEND=hip` answers every prompt,
+  AR included, on the same load.
+
+So the one-row Flash-Next tape is the difference. Upstream's receipt is on a
+different profile (35B-A3B, no PLE rows), and `retained_redline_default`
+cannot see which profile a load is, so the automatic cell is now refused for
+any Qwen4 AR load. `replay.backend = "redline"` still selects it for an
+operator who wants the 35B receipt, and the cell can be re-armed when the tape
+replays here.
+
+Measured cost of the workaround, one card, 86 KB / 21.5k-token prompt
+(md5 `61817445a2a667713911331b531ed286`, `benchmarks/prompts/bare_factual.txt`
+repeated), greedy, 64 tokens, thinking off, `--max-seq 32768`:
+
+| Spec arm | Route | tau | tok/s | TTFT |
+|---|---|---|---|---|
+| `off` | HIP (fail-closed default) | - | 21.2 | 4.24 s |
+| `mtp` | HIP + native MTP | 2.71 | 28.6 | 4.55 s |
+
+AR is 74 % of the MTP rate at this context, and MTP's tau of 2.71 (against
+4.13 on the earlier 22k prompt) shows acceptance is prompt-dependent, so the
+tau number must always travel with its prompt.
+
+The retained AR lever stays on the list as the largest single-card decode
+item: upstream's 1.51× AR gain, plus removing ~10 µs of launch cost per
+kernel that the eager step pays ~882 times. Reproducing the tape failure on
+this host is the prerequisite, and the local fixture set cannot separate
+"Flash-Next profile" from "this host": the 35B-A3B artifact is not staged.
