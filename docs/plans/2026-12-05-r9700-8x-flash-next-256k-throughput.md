@@ -1048,3 +1048,28 @@ are identical), and an EP verify at `dflash_block <= 4` so the verify window
 fits the EP row window native MTP already uses. Draft tokens are deterministic
 across ranks, so the replicated drafter is sound if the verify stays at or below
 that window; wider proposals need a wider EP verify first.
+
+## 16. DSpark drafter: the artifact exists, the loader does not
+
+A DSpark drafter for this exact trunk exists
+(`shadowpa0327/Qwen3.8-Flash-Next-DSpark`, 1.33 GB BF16, architecture
+`DSparkDraftModel`): block 7, target layers [1, 12, 23, 34, 45], markov head
+rank 256 (`vanilla`), confidence head with markov
+(`confidence_head_alpha = 1`), projector `dspark`. It is staged at
+`/data/ai/text/qwen3.8-dspark-bf16`.
+
+`dflash_convert --mq4v2` accepts it and writes a 336.80 MiB artifact, but the
+load runs of that artifact say:
+
+```
+qwen4: DFlash2 speculator: draft '...' is a legacy DFlash draft (no candidate
+selector); this target runs DFlash2 drafts only.
+```
+
+So the converter loses the DSpark candidate selector: the confidence and markov
+heads are not part of the DFlash2 artifact format the Qwen4 runtime reads. The
+Qwen4 crate has no DSpark implementation at all — `expert_cache_config.rs`
+only refuses DSpark speculation (line 244) — and the existing `load_dspark`
+paths are DeepSeek V4 and Inkling2 only. DSpark on Qwen3.8-Flash-Next is a
+new loader + selector (markov head, confidence head, `main_proj`), not an
+artifact drop-in. Work item, not a measurement.
