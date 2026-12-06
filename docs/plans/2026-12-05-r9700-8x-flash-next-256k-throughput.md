@@ -945,3 +945,36 @@ At 24k context the same route decodes at 31.8 token/s, so full context costs
 3.3 token/s in §3.5 was a thinking-budget artifact of an 8-token cap, not a
 decode ceiling: the route decodes at 22–32 token/s when the model is allowed
 to answer.
+
+### Concurrency on the EP8 route does not batch (2026-12-05)
+
+`serve.vmm_batch` admits lane batching on a **single card only**
+(`docs/SERVE.md` § Flash-Next exact lane batching: "On a single GPU …
+EP2 lanes are unchanged"). No lane store is staged for an EP8 load, so the
+route serves one request at a time.
+
+Measured through the installed unit with `HIPFIRE_BATCH=8`
+(`--continuous-batch-size 8`) and `serve.vmm_batch` left off:
+
+| Concurrency | Wall | Lanes |
+|---|---|---|
+| K=1, 12,728 tokens | 35.5 s | 1 |
+| K=8, 12,728 tokens | 234.8 s | 8, finishing 29.4 s apart |
+
+The eight lanes finish at a fixed 29.4 s spacing, so they are serialized:
+concurrency multiplies latency and adds no aggregate throughput (80 output
+tokens in 234.8 s). At this context the prefill, not decode, dominates the
+latency either way.
+
+Two consequences:
+
+1. A 256k-context throughput target on 8 cards is a **latency** question,
+   not a batching one, until EP lane batching exists. The per-session decode
+   of 22.4 token/s is the aggregate too.
+2. Testing lanes needs one visible card (`HIP_VISIBLE_DEVICES` restricted to
+   one, not `HIPFIRE_TOPOLOGY_EP=1`, which still reserves all eight), and
+   the full model does not fit one card without host offload.
+
+The guard also reports the kernel recovery parameters are still not applied:
+`amdgpu.lockup_timeout` unset, `amdgpu.mes_watchdog_mode` unset,
+`amdgpu.gpu_recovery=-1`. The installer script exists and has not been run.

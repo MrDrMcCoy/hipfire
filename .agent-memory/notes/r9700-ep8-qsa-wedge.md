@@ -112,3 +112,10 @@ Near-256k (213,493 prompt tokens) with thinking off and 128 tokens: wall
 coherent content, all GPUs idle after stop. The earlier "3.3 tok/s"
 one-stream ceiling was an 8-token thinking-budget artifact, not a decode
 ceiling.
+
+## Concurrency (2026-12-05)
+
+EP8 route: no lane store, one request at a time. K=1 12,728 tokens = 35.5 s;
+K=8 = 234.8 s with lanes finishing 29.4 s apart (serialized). Lane batching
+is single-card only (docs/SERVE.md), and `HIPFIRE_TOPOLOGY_EP=1` still
+reserves all eight GPUs — restrict `HIP_VISIBLE_DEVICES` instead.
