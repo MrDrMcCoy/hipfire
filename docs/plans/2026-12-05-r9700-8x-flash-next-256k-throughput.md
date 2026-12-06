@@ -605,6 +605,46 @@ DeepSeek is not servable today. The design target is:
 
 This is a feature project, not a serve flag.
 
+### What the source actually is (2026-12-05)
+
+The host does not hold a BF16 DeepSeek. `/data/ai/text/DeepSeek-V4.1-Flash-1017`
+is 517 GB of 48 safetensors shards whose own metadata says
+`quantization_config: {fp8, weight_block_size [32, 32], scale_fmt ue8m0,
+expert_dtype fp4}`. Read from the headers:
+
+| Shard | Contents |
+|---|---|
+| 1 | 263 BF16 tensors (dense, attention, gates), 0.97 GB |
+| 5–40 | 1,152 `I8` + 1,160 `F8_E8M0` scale tensors per layer: routed experts as E4M3 bytes with one E8M0 scale per 32×32 block, 7.4 GB |
+| 48 | engram layer 14 table `F8_E4M3 [384,016,682, 256]` 91.6 GiB plus its `F8_E8M0 [384,016,682, 8]` scales 2.9 GiB, `wkv` `F8_E4M3 [25,600, 6,144]`, `q_weight`/`k_weight` BF16 |
+
+The text config: 40 layers, 384 routed experts top-6 with 1 shared,
+hidden 5120, MoE intermediate 2304, `q_lora_rank` 1280, `head_dim` 512,
+`num_key_value_heads` 1, rope YaRN ×16 from 65,536, `max_position_embeddings`
+1,048,576, engram layers 1 and 14 (8 heads, 256 dims, 384,006,168 and
+384,016,682 rows, max n-gram 4), DSpark layers 37–39, block 5, Markov rank
+256, index attention 512 on eight source layers, `compress_ratios` up to 2.
+
+So:
+
+- The expert and engram tables are **already low precision** (FP8 E4M3 with
+  E8M0 block scales). A hipfire artifact is a re-quantization of FP8, not of
+  BF16, and the only exact reference is the FP8 source itself. The quantizer
+  already reads this shape (`dequant.rs::tensor_to_f32_with_optional_fp8_scale`
+  handles `I8`/`F8_E4M3` + `F8_E8M0`, including a `[1, 32]` MXFP8 block);
+  the `[32, 32]` expert block has to be checked, not assumed.
+- Two engram tables are ~189 GiB in FP8, before any copy, and host RAM is
+  251 GB total with 116 GB available. A BF16 shadow is 378 GiB. Neither table
+  fits host memory, so §8's "place the 110.6 GB engram table in host memory"
+  understates the measured size and cannot work for two layers: the engram
+  tables have to stay on NVMe, mmap'd and paged, with a bounded hot-row
+  cache in VRAM. Materializing the table is not an option at any dtype.
+- The `wkv` table (0.15 GiB per layer) and the `hc_*` hyper-connection
+  parameters are new tables the arch crate does not have: `engram` appears
+  nowhere under `crates/hipfire-arch-deepseek4/src`.
+- A DeepSeek serve remains a feature project: carrier, engram, `hc_*`,
+  DSpark, index attention and compressible attention are all missing.
+
 ## 9. Quantization comparison and selection
 
 ### What exists
@@ -888,3 +928,20 @@ The load logs `kernels: WARNING unplanned kernel qwen4_moe_sym_check_gfx1201`
 (and `qwen4_mq6_sym_check_gfx1201`) bound lazily during load on the predicted
 fallback route plan. The route runs; the warning is a plan gap for the
 symmetry-check kernels, not a wedge. Do not treat it as a failure.
+
+### Full-context decode at near-256k (2026-12-05)
+
+The same request with `chat_template_kwargs: {"enable_thinking": false}` and
+128 tokens returns content instead of spending the budget on thinking:
+
+- 213,493 prompt tokens, wall 350.4 s, `finish_reason: length`.
+- TTFT 345.9 s → prefill 620.8 token/s.
+- Decode 22.4 token/s (128 content tokens in the remaining 4.5 s).
+- Content is coherent (it describes the codebase), so this is a real decode
+  rate, not an attractor failure.
+
+At 24k context the same route decodes at 31.8 token/s, so full context costs
+30% of decode and 4.5× of prefill time. The short-prompt 32k ceiling of
+3.3 token/s in §3.5 was a thinking-budget artifact of an 8-token cap, not a
+decode ceiling: the route decodes at 22–32 token/s when the model is allowed
+to answer.

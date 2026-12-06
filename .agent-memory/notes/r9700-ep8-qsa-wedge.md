@@ -104,3 +104,11 @@ are now off and `sudo -n rocm-smi -d N --gpureset` works. A stale `daemon`
 child outlived a manual server kill and held 240 GB of VRAM across all eight
 cards at 0% use; the guard matches that executable too and refuses while it
 lives. The guard reports idle after `systemctl stop` and `--reset` exits 0.
+
+## Full-context decode (2026-12-05)
+
+Near-256k (213,493 prompt tokens) with thinking off and 128 tokens: wall
+350.4 s, TTFT 345.9 s (prefill 620.8 token/s), decode 22.4 token/s,
+coherent content, all GPUs idle after stop. The earlier "3.3 tok/s"
+one-stream ceiling was an 8-token thinking-budget artifact, not a decode
+ceiling.

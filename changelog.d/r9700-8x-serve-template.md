@@ -44,3 +44,7 @@
   `amdgpu.mes_log_enable=1` already fixes the MES TLB timeout and does not
   help this host, so the helper wrote unmeasured boot parameters. The
   guard warns on those parameters instead of failing a start.
+- **Measured: the DeepSeek V4.1 source is FP8, not BF16.** Its 48 shards
+  carry routed experts as E4M3 + E8M0 `[32, 32]` blocks and two engram
+  tables of ~189 GiB total, so the quantizer re-quantizes FP8 and the
+  engram tables cannot be host-mapped on this host (116 GB available).
