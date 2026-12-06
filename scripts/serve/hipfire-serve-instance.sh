@@ -59,6 +59,6 @@ export HSA_USERPTR_FOR_PAGED_MEM=${HSA_USERPTR_FOR_PAGED_MEM:-1}
 exec "$HIPFIRE_BIN" serve \
     --model "$HIPFIRE_MODEL" \
     --max-seq "$HIPFIRE_MAX_SEQ" \
-    --spec off \
+    --spec "${HIPFIRE_SPEC:-off}" \
     --continuous-batch-size "$HIPFIRE_BATCH" \
     --idle-timeout "$HIPFIRE_IDLE_TIMEOUT"

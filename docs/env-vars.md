@@ -1294,6 +1294,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_BASELINE_PROMPT_MODE` | scripts/archive/baseline_quant_smoke.sh | harness |
 | `HIPFIRE_BASELINE_WIDE_MARGIN` | scripts/archive/baseline_quant_smoke.sh | harness |
 | `HIPFIRE_BATCH` | scripts/serve/hipfire-serve-instance.sh | harness |
+| `HIPFIRE_SPEC` | scripts/serve/hipfire-serve-instance.sh | harness |
 | `HIPFIRE_BATCHED_HEAD_VERIFY` | crates/hipfire-arch-qwen35/src/forward_slots.rs | developer |
 | `HIPFIRE_BENCH_AB` | benchmarks/scripts/bench_dflash_27b_gfx906.sh | harness |
 | `HIPFIRE_BENCH_BACKEND` | scripts/kernel-tune-loop.sh | harness |

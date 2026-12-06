@@ -978,3 +978,35 @@ Two consequences:
 The guard also reports the kernel recovery parameters are still not applied:
 `amdgpu.lockup_timeout` unset, `amdgpu.mes_watchdog_mode` unset,
 `amdgpu.gpu_recovery=-1`. The installer script exists and has not been run.
+
+### Discrepancy versus r9700-stack (2026-12-05)
+
+r9700-stack reaches 222.9 tok/s single-stream on Flash-Next (TP4, MTP-3,
+`notes/decode-step.md`, `notes/release-v0.4.3.md`); hipfire measured 31.8
+before this pass. `199 / 31.8 = 6.26x`, and it is the product of two
+factors: their 16.4 ms step against our 31.4 ms token (1.9x) and their 3.26
+tokens a step against our 1 (3.26x). `1.9 x 3.26 = 6.2`.
+
+1. **Speculation was off by policy.** `scripts/serve/hipfire-serve-instance.sh`
+   hard-coded `--spec off` while the qwen4 bundle already loads an MTP head
+   (159.4 MiB/rank, `native MTP on`). `HIPFIRE_SPEC=mtp` changed the
+   installed profile: 12,728-token chat now decodes **74.2 tok/s** (TTFT
+   29.3 s, 434 tok/s prefill) against 31.8 with 620 tok/s prefill, so the
+   MTP head charges prefill and buys 2.33x decode. They run MTP-3 (three
+   draft tokens, 3.11 tokens/step, 90 % acceptance at 12.7k); we get ~2.3.
+2. **Their step is 16.4 ms against our 31.4.** It is 11.4 ms of kernel
+   time and ~5 ms of node cost: 1,766 kernels replayed from a HIP graph at
+   2.9-3.1 us a node against 10.7 us eager. Our decode is ~882 eager
+   launches (six experts x three projections x 49 layers) = ~9.4 ms of launch
+   overhead alone, and Redline is not admitted on multi-device EP8.
+3. **Their MoE is one grouped GEMM a layer** (2 launches, 2.65 ms, near the
+   HBM ceiling); ours is per-expert GEMV. Their fp8 hyper-connection decode
+   GEMMs cut a 3.48 ms bf16 term, they fuse activation quant into the
+   dense fp8 GEMM (96 launches/step), and they run the shared expert on an
+   aux stream (0.82 ms overlapped).
+4. **Collectives:** they graph-time a four-rank two-shot all-reduce with
+   calibrated cutoffs (1.25 ms a step) against our eight-rank peer
+   dispatch+combine per layer.
+
+Order: MTP-3 width, then the grouped MoE decode GEMM, then replay on the
+multi-device route.
