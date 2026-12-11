@@ -1221,15 +1221,49 @@ grouped class. At C=1 both AR and MTP therefore run the ≤ 8-row serial MoE gro
 single card or a wider verify-row cap first. That is why the depth sweep is flat:
 the launch structure does not change between depth 3 and 7.
 
-### 18.4 Served prefill is 2.3× slower than the `hipfire run` route
+### 18.4 Prefill: the Dec-5 rate does not reproduce, and the route is excluded
 
-The served route prefills 19,316 tokens in 37.5 s (515 tok/s) with chunk 24576, and
-213,491 tokens in 345.7 s (618 tok/s). The chunk-row sweep through `hipfire run`
-measured 18.39 s at 21.5 k (1,170 tok/s). Prefill rate on the served route is flat
-in length (515 → 618 tok/s), so the gap to the `run` route is not long-context
-attention: it is a route difference to find, and prefill is now the dominant part of
-a 256 k request (345 s against about 6 s of decode).
+The served route prefills 19,316 tokens (20,321 by the daemon's count) in 37.5 s
+and 213,491 tokens in 345.7 s. The `hipfire run` route on the identical prompt
+and flags reads `ttft=32.4 s` (598 tok/s), so served and `run` agree within 16 %
+and the earlier "served is 2.3× slower than `run`" claim was a cross-build
+comparison, not a route difference. Both routes are correct; the number to explain
+is that **§14 measured 18.39 s at 21,504 tokens (1,170 tok/s) with the same
+shape, which is 1.76× the rate measured today**.
 
-Open after this section: the remaining decode levers are the per-kernel launch cost
-on the multi-device route (Redline is single-device) and the non-MoE kernels, not
-the MoE route; then the served-versus-`run` prefill gap in 18.4.
+Swept today, one `hipfire run` a setting, 20,321-token prompt, chunk 24576:
+
+| Setting | TTFT |
+|---|---|
+| chunk 4096 (default) | 114.8 s |
+| chunk 24576 | 32.4 s |
+| chunk 24576, `--max-seq 65536` | 32.5 s |
+| chunk 24576, `--max-seq 24576` | 32.4 s |
+| chunk 24576, `--kv-backend legacy` | 31.9 s |
+| chunk 24576, gathered QSA PM image on | 32.4 s |
+
+So the chunk lever holds at 3.5× (4096 against 24576), and four candidates are
+excluded as the cause of the 1.76× gap: the KV context size, the KV backend, the
+gathered QSA route, and the chunk count. Host load up to 13 and prompt-cache state
+are excluded by §18.2 and by the throwaway-request data.
+
+Two more facts narrow it further:
+
+- The only code change between the §14 measurement (`a117b55a3`) and today is
+  `crates/hipfire-runtime/src/config.rs` (the Qwen4 retained-AR admission guard,
+  which returns `false` for `ep != 1` before any Qwen4 rule runs). `beta` has not
+  moved since `a117b55a3`, so **the tree cannot account for the gap**: it is the
+  artifact, the route plan or the host.
+- Per-row cost scales superlinearly with the prompt even in a single chunk:
+  4,064 tokens → 13.9 s, 8,128 → 15.4 s, 20,321 → 32.4 s. The marginal cost
+  per 1k tokens rises from 0.36 s (4 k → 8 k) to 0.70 s (8 k → 20 k), so the
+  residual is per-row work that grows with the prefix, i.e. attention, and the
+  zero-row intercept is about 9 s a request.
+- On the `run` route plain AR decodes at 0.9-6.2 tok/s, not the 40.15 the served
+  route measures, so `run` is a valid prefill proxy and a misleading decode one.
+
+Open after this section: the prefill regression needs the artifact's quant config
+compared against §14's build (the Dec-5 file is deleted) and a per-kernel prefill
+profile, which `rocprofv3` does not produce on this host (§15). The decode levers
+are unchanged: the per-kernel launch cost on the multi-device route (Redline is
+single-device) and the non-MoE kernels.
