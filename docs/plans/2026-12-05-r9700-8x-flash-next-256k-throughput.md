@@ -1137,3 +1137,99 @@ item: upstream's 1.51× AR gain, plus removing ~10 µs of launch cost per
 kernel that the eager step pays ~882 times. Reproducing the tape failure on
 this host is the prerequisite, and the local fixture set cannot separate
 "Flash-Next profile" from "this host": the 35B-A3B artifact is not staged.
+
+## 18. Speculation depth is flat on EP8, and the grouped route is unreachable at C=1 (2026-12-11)
+
+The staged build was re-pulled from the registry on 2026-12-11 after the
+Dec-10 deletion: `qwen3.8:flash-next` pulls `qwen3.8-flash-next-base.mq4-xts`
+(70.89 GB) plus `qwen3.8-flash-next.ple-q8` (54.40 GB), and the PLE row file is
+hard-linked to the loader-named `…base.mq4-xts.ple-q8`. The route is EP8,
+gather off, peer all-reduce on, `HIPFIRE_PREFILL_CHUNK_ROWS=24576`,
+`HIPFIRE_IDLE_TIMEOUT=0`, memory clock 1,258 MHz. Load took 104.7 s and the
+summary line reads `spec: qwen4 native mtp K=7, n-gram copy lane on`,
+`placement: experts: fully resident`.
+
+`HIPFIRE_SPEC=auto` does not arm MTP on this route: the load logs
+`spec: off (DFlash off: speculation.dflash=off; MTP off: pp/ep topology
+(explicit --spec mtp arms it))`. Every arm below therefore sets `HIPFIRE_SPEC`
+explicitly.
+
+Material: `benchmarks/prompts/bare_factual.txt` repeated to 86,000 bytes
+(md5 `e4e70189203848e36bd4ff2f7432f12d`), 19,316 prompt tokens, greedy,
+thinking off, 64 content tokens; `benchmarks/clients/decode_probe.py`.
+
+### 18.1 Draft depth (one load an arm, 2026-12-11)
+
+| Arm | `HIPFIRE_SPEC` | `HIPFIRE_MTP_K` | `HIPFIRE_MTP_NGRAM` | run 1 | run 2 |
+|---|---|---|---|---|---|
+| plain AR | `off` | deleted | `off` | 38.98 | **40.20** |
+| native MTP | `mtp` | 3 | `auto` | 59.99 | **76.87** |
+| native MTP | `mtp` | 5 | `auto` | 52.90 | **76.14** |
+| native MTP | `mtp` | 7 | `auto` | 59.90 | **75.08** |
+| native MTP | `mtp` | 7 | `off` | 54.40 | **76.26** |
+
+Run 1 is the first request after a fresh load and reads 8-28 % low: it pays the
+first-touch kernel binds and page-in, so only run 2 is a decode sample. Depth 3, 5
+and 7 land within 2.4 % and the n-gram copy lane within 1.6 %, so **depth is not
+the lever**: the `mtp auto` chooser starts a fresh prompt at `min(3, cap)` and
+nothing above three drafts is redeemed at 19.3 k.
+
+### 18.2 The load-counted AR/MTP comparison (2026-12-11)
+
+Eight fresh loads, ABBA order `ar mtp mtp ar mtp ar ar mtp`, one throwaway request
+and one timed request a load:
+
+| arm | loads (decode tok/s) | median | spread |
+|---|---|---|---|
+| plain AR | 40.07, 40.14, 40.15, 40.17 | **40.15** | 0.25 % |
+| native MTP K=7 | 70.75, 73.78, 75.16, 76.29 | **74.47** | 7.3 % |
+
+**MTP is 1.855× plain AR, bootstrap interval [1.762, 1.900]** (4000 resamples of
+each arm's four loads). The AR arm is the non-speculating one, so its tight spread
+is the expected shape; the MTP spread is 7.3 %, which is what acceptance noise
+looks like.
+
+The step cost accounts for the whole gain, and both halves are measured:
+
+- AR commits one token a step: `1 / 40.15 = 24.91 ms`.
+- MTP commits `tau + 1 = 3.2` tokens a window (the request log reads
+  `64 tok, 20 windows`, gateway `tau` 2.15-2.32): `2.235 / 74.47 = 30.01 ms`.
+- A verify window therefore costs **1.20×** an AR step for **2.24 tokens**, and
+  `2.235 / 1.204 = 1.855`. Prefill and client time are outside the number
+  (ttft 0.04 s on a warm prefix).
+
+Two corrections to earlier sections:
+
+- Run 1 of an MTP load is 20-31 % below run 2 (52.2-57.1 against 70.75-76.29),
+  so the throwaway request matters for the speculation arm and hardly at all for AR
+  (later AR run 1s are 38.86-38.95 against 40.07-40.17).
+- Host load does not explain decode here: slots 4 and 7 ran at load average 13.07
+  and 8.88 and AR decode stayed at 40.14-40.15. The load is recorded so a dirty
+  load is visible, not to excuse a number.
+
+`tau` fell from 2.32 to 2.15 across the block, so the depth in use is 2.15-2.32
+rather than the 2.71 the single-card run reported; the per-request log line and the
+gateway summary agree on it.
+
+### 18.3 The grouped routed-MoE route is unreachable at C=1
+
+It is the `9..=64`-row window (`bundle.rs:6534`, `gpu_forward_lanes.rs:1963`), while
+`mtp_k` is capped at `qwen4_row_exact_verify_rows(gpu)` − 1 = 7 on gfx1201
+(`gpu_forward.rs:338`), so a verify window is at most 8 rows: one row short of the
+grouped class. At C=1 both AR and MTP therefore run the ≤ 8-row serial MoE groups
+(one pass a layer either way), and reaching the grouped route needs C ≥ 2 lanes on a
+single card or a wider verify-row cap first. That is why the depth sweep is flat:
+the launch structure does not change between depth 3 and 7.
+
+### 18.4 Served prefill is 2.3× slower than the `hipfire run` route
+
+The served route prefills 19,316 tokens in 37.5 s (515 tok/s) with chunk 24576, and
+213,491 tokens in 345.7 s (618 tok/s). The chunk-row sweep through `hipfire run`
+measured 18.39 s at 21.5 k (1,170 tok/s). Prefill rate on the served route is flat
+in length (515 → 618 tok/s), so the gap to the `run` route is not long-context
+attention: it is a route difference to find, and prefill is now the dominant part of
+a 256 k request (345 s against about 6 s of decode).
+
+Open after this section: the remaining decode levers are the per-kernel launch cost
+on the multi-device route (Redline is single-device) and the non-MoE kernels, not
+the MoE route; then the served-versus-`run` prefill gap in 18.4.
